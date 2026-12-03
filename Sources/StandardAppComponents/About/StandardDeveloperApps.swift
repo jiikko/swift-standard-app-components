@@ -53,7 +53,7 @@ public enum StandardDeveloperApps {
     public static let all: [StandardDeveloperApp] = [
         StandardDeveloperApp(
             name: "Video Grid Player", bundleIdentifier: "com.jiikko.VLCMultiVideoPlayer", appStoreID: "6758890486",
-            availability: .worldwide, summaries: ["en": "Play up to 9 videos at once", "ja": "最大9本の動画を同時再生"]
+            availability: .worldwide, summaries: ["en": "Play up to 16 videos at once", "ja": "最大16本の動画を同時再生"]
         ),
         StandardDeveloperApp(
             name: "Obaket", bundleIdentifier: "com.jiikko.obaket", appStoreID: "6768261740",
