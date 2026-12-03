@@ -46,7 +46,7 @@ public struct StandardDeveloperApp: Equatable, Sendable {
 
 /// 同じ開発者のアプリの一覧 (issue: vlc-multi-video-player 441)。アプリを足すときはここに 1 行足すと、この部品を使う全部のアプリに出る。
 ///
-/// 一言の説明は各アプリの App Store のサブタイトル (`releases/current/metadata/<locale>/subtitle.txt` など) を写したもの。
+/// 一言の説明は各アプリの App Store のサブタイトル (`appstore-listing/metadata/<locale>/subtitle.txt`・`releases/<version>/metadata/<locale>/subtitle.txt` など。置き場はアプリごとに違う) を写したもの。
 /// サブタイトルを変えたらここも直す。
 public enum StandardDeveloperApps {
     /// 全部のアプリ (並び順は About に出す順)
