@@ -66,23 +66,32 @@ final class StandardTabStripRevealTests: XCTestCase {
                 settledLastViewport = scroll.contentView.bounds
             }
         }
-        try await waitUntil("first tab is not settled") { scroll.contentView.bounds.minX == 0 }
+        try await waitUntil("first tab is not settled") { scroll.contentView.bounds.minX <= 0.5 }
         let before = scroll.contentView.bounds.minX
         selection.active = 2
         try await Task.sleep(for: .milliseconds(350))
         XCTAssertTrue(visible(2))
         XCTAssertEqual(scroll.contentView.bounds.minX, before, accuracy: 0.5)
-        selection.active = 11
-        try await waitUntil("first reveal did not start") { scroll.contentView.bounds.minX > before }
-        let interrupted = try XCTUnwrap((0..<11).first { id in
-            guard let tab = frame(id) else { return false }
-            return visible(id) && tab.maxX < settledLastViewport.minX
-        }, "interruption must select a tab that the previous reveal would completely hide")
+        // 遅いマシンでは動きの途中を見る前に端へ着くことがあるので、途中を捕まえるまで先頭からやり直す
+        var caught: Int?
+        for _ in 0..<20 where caught == nil {
+            selection.active = 0
+            try await waitUntil("strip did not return to the first tab") { scroll.contentView.bounds.minX <= 0.5 }
+            // 前の動きと送り直しの見直しが残らないよう、間を空けてから始める
+            try await Task.sleep(for: .milliseconds(600))
+            selection.active = 11
+            try await waitUntil("first reveal did not start") { scroll.contentView.bounds.minX > before }
+            caught = (0..<11).first { id in
+                guard let tab = frame(id) else { return false }
+                return visible(id) && tab.maxX < settledLastViewport.minX
+            }
+        }
+        let interrupted = try XCTUnwrap(caught, "interruption must select a tab that the previous reveal would completely hide")
         selection.active = interrupted
         // The target is visible at the instant of selection even on the broken implementation.
         // Check after the previous 0.2 s reveal, not just when visibility first becomes true.
         try await Task.sleep(for: .milliseconds(450))
-        XCTAssertTrue(visible(interrupted), "earlier animation hid the newly selected tab")
+        try await waitUntil("earlier animation hid the newly selected tab") { visible(interrupted) }
     }
 
     private struct Harness: View {

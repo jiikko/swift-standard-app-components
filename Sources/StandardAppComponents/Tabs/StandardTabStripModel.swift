@@ -39,10 +39,18 @@ final class StandardTabStripModel<Item: Identifiable> {
     @ObservationIgnored private var revealDestination: (id: Item.ID, expires: ContinuousClock.Instant)?
     @ObservationIgnored private var revealRequest: UInt = 0
 
-    private let now: () -> ContinuousClock.Instant
+    @ObservationIgnored private var lastRevealStart: ContinuousClock.Instant?
 
-    init(now: @escaping () -> ContinuousClock.Instant = { .now }) {
+    private let now: () -> ContinuousClock.Instant
+    private let settle: @MainActor () async -> Void
+
+    /// - Parameter settle: 前のスクロールが止まるまでの待ち
+    init(
+        now: @escaping () -> ContinuousClock.Instant = { .now },
+        settle: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .milliseconds(300)) }
+    ) {
         self.now = now
+        self.settle = settle
     }
 
     /// 描く並び。閉じた直後の描画ではまだ `closingTabs` に入っていない (onChange は描画の後) ので、同じ見分けでここでも残す
@@ -107,12 +115,27 @@ final class StandardTabStripModel<Item: Identifiable> {
         guard let id else { return }
         Task { @MainActor in
             guard self.revealRequest == request else { return }
-            guard self.needsReveal(to: id) else { return }
-            let duration = 0.2
-            self.revealDestination = (id, self.now().advanced(by: .seconds(duration)))
-            withAnimation(.easeOut(duration: duration)) {
-                scroll(id)
+            // macOS 15 の SwiftUI は、動いている途中のスクロールに出した scrollTo を無視することがあり、帯は前の送り先で止まる
+            // (0.2 秒の動きに対し、0.26 秒後に出したものも無視された)。前の送りから間もないときだけ、止まった頃に見直して送り直す。
+            // いつも見直すと、送った直後に利用者が自分でスクロールした帯を引き戻す。
+            let mayBeIgnored = self.lastRevealStart.map { self.now() < $0.advanced(by: .milliseconds(500)) } ?? false
+            if self.needsReveal(to: id) { self.startReveal(to: id, scroll: scroll) }
+            guard mayBeIgnored else { return }
+            for _ in 0..<3 {
+                await self.settle()
+                guard self.revealRequest == request, self.needsScroll(to: id) else { return }
+                self.startReveal(to: id, scroll: scroll)
             }
+        }
+    }
+
+    private func startReveal(to id: Item.ID, scroll: (Item.ID) -> Void) {
+        let duration = 0.2
+        let start = now()
+        lastRevealStart = start
+        revealDestination = (id, start.advanced(by: .seconds(duration)))
+        withAnimation(.easeOut(duration: duration)) {
+            scroll(id)
         }
     }
 
