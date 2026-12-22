@@ -72,6 +72,18 @@ final class StandardTabStripModelTests: XCTestCase {
         try await waitUntil("new selection was left behind") { calls == [11, 1] }
     }
 
+    func testUnmeasuredDestinationCanStillDisplaceAVisibleSelection() async throws {
+        let model = StandardTabStripModel<Tab>()
+        model.viewportWidth = 412
+        model.recordScrollRow(CGRect(x: 0, y: 0, width: 1216, height: 30))
+        model.recordTabSpan(8...108, for: 0)
+        var calls: [Int] = []
+        model.reveal(11) { calls.append($0) }
+        try await waitUntil("unmeasured tab never requested") { calls == [11] }
+        model.reveal(0) { calls.append($0) }
+        try await waitUntil("did not supersede the unmeasured destination") { calls == [11, 0] }
+    }
+
     // MARK: - 足したタブ
 
     func test_閉じたタブを縮めている途中に足したタブも足したと見る() {

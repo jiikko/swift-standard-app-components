@@ -102,8 +102,10 @@ final class StandardTabStripModel<Item: Identifiable> {
         Task { @MainActor in
             guard self.revealRequest == request else { return }
             // いま見えていても、前の選択へのスクロールが終わった時に隠れるなら向け直す。
-            let pendingOffset = self.revealDestination.flatMap { self.destinationOffset(for: $0) }
-            guard self.needsScroll(to: id) || pendingOffset.map({ self.needsScroll(to: id, at: $0) }) == true else { return }
+            let leavesViewport = self.revealDestination.map { previous in
+                previous != id && (self.destinationOffset(for: previous).map { self.needsScroll(to: id, at: $0) } ?? true)
+            } ?? false
+            guard self.needsScroll(to: id) || leavesViewport else { return }
             self.revealDestination = id
             withAnimation(.easeOut(duration: 0.2)) {
                 scroll(id)
