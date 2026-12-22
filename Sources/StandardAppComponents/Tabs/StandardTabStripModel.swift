@@ -32,10 +32,12 @@ final class StandardTabStripModel<Item: Identifiable> {
     private var displayedIDs: [Item.ID] = []
     /// 前に描いた consumer のタブ。閉じた直後 (consumer の一覧から抜けた後) も、縮めている間はこれで描く
     @ObservationIgnored private var renderedItems: [Item.ID: Item] = [:]
-    /// スクロールの見えている所に対するタブの左右の端と、見えている所の幅。選んだタブを送るかを決める。
-    /// スクロールのたびに変わるので観測しない (body を描き直させない)
-    @ObservationIgnored private var visibleSpans: [Item.ID: ClosedRange<CGFloat>] = [:]
+    // タブの位置は行の座標で保持する。スクロールで変わるのは行の表示位置だけ。
+    @ObservationIgnored private var tabSpans: [Item.ID: ClosedRange<CGFloat>] = [:]
+    @ObservationIgnored private var scrollRow: CGRect?
     @ObservationIgnored var viewportWidth: CGFloat = 0
+    @ObservationIgnored private var revealDestination: Item.ID?
+    @ObservationIgnored private var revealRequest: UInt = 0
 
     /// 描く並び。閉じた直後の描画ではまだ `closingTabs` に入っていない (onChange は描画の後) ので、同じ見分けでここでも残す
     func entries(for items: [Item], collapses: Bool) -> [StandardTabClosing.Entry<Item.ID>] {
@@ -75,22 +77,46 @@ final class StandardTabStripModel<Item: Identifiable> {
         }
     }
 
-    /// タブの左右の端 (スクロールの見えている所の座標)
-    func recordVisibleSpan(minX: CGFloat, maxX: CGFloat, for id: Item.ID) {
-        guard minX <= maxX else { return }
-        visibleSpans[id] = minX...maxX
+    func recordTabSpan(_ span: ClosedRange<CGFloat>, for id: Item.ID) {
+        tabSpans[id] = span
+    }
+
+    func recordScrollRow(_ frame: CGRect) {
+        scrollRow = frame
+        if let id = revealDestination, let end = destinationOffset(for: id), abs(end + frame.minX) <= 0.5 {
+            revealDestination = nil
+        }
+    }
+
+    private func destinationOffset(for id: Item.ID) -> CGFloat? {
+        guard let scrollRow, let span = tabSpans[id], viewportWidth > 0 else { return nil }
+        // scrollTo(anchor: .center) は行の両端で止まる。
+        let centered = (span.lowerBound + span.upperBound - viewportWidth) / 2
+        return min(max(0, centered), max(0, scrollRow.width - viewportWidth))
+    }
+
+    func reveal(_ id: Item.ID?, scroll: @escaping @MainActor (Item.ID) -> Void) {
+        revealRequest &+= 1
+        let request = revealRequest
+        guard let id else { return }
+        Task { @MainActor in
+            guard self.revealRequest == request else { return }
+            // いま見えていても、前の選択へのスクロールが終わった時に隠れるなら向け直す。
+            let pendingOffset = self.revealDestination.flatMap { self.destinationOffset(for: $0) }
+            guard self.needsScroll(to: id) || pendingOffset.map({ self.needsScroll(to: id, at: $0) }) == true else { return }
+            self.revealDestination = id
+            withAnimation(.easeOut(duration: 0.2)) {
+                scroll(id)
+            }
+        }
     }
 
     /// 選んだタブを見える所へ送るか。全部見えていれば送らない (押したタブの下で帯が動くと、ダブルクリックの 2 回目が
     /// 隣のタブに当たる)。隠れている・一部が切れている・まだ測っていない (足した直後) なら送る
-    func needsScroll(to id: Item.ID) -> Bool {
-        guard let span = visibleSpans[id] else { return true }
-        return !Self.isFullyVisible(span, viewportWidth: viewportWidth)
-    }
-
-    static func isFullyVisible(_ span: ClosedRange<CGFloat>, viewportWidth: CGFloat) -> Bool {
-        // 端数の丸めで 0.5pt はみ出しても見えていると見る
-        viewportWidth > 0 && span.lowerBound >= -0.5 && span.upperBound <= viewportWidth + 0.5
+    func needsScroll(to id: Item.ID, at offset: CGFloat? = nil) -> Bool {
+        guard let span = tabSpans[id], let scrollRow, viewportWidth > 0 else { return true }
+        let left = offset ?? -scrollRow.minX
+        return span.lowerBound < left - 0.5 || span.upperBound > left + viewportWidth + 0.5
     }
 
     /// 足したタブの出す動きが終わった
@@ -134,7 +160,8 @@ final class StandardTabStripModel<Item: Identifiable> {
         }
         renderedItems = nextItems
         widths = widths.filter { liveIDSet.contains($0.key) || closingTabs[$0.key] != nil }
-        visibleSpans = visibleSpans.filter { liveIDSet.contains($0.key) }
+        tabSpans = tabSpans.filter { liveIDSet.contains($0.key) }
+        if let revealDestination, !liveIDSet.contains(revealDestination) { self.revealDestination = nil }
         appearingIDs = appearingIDs.filter { liveIDSet.contains($0) }
         if let draggingID, !liveIDSet.contains(draggingID) {
             resetDrag()

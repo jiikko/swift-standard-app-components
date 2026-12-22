@@ -1,0 +1,90 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import StandardAppComponents
+
+@MainActor
+final class StandardTabStripRevealTests: XCTestCase {
+    private struct Tab: Identifiable { let id: Int }
+
+    @Observable
+    fileprivate final class Selection {
+        var active = 0
+    }
+
+    private struct Marker: NSViewRepresentable {
+        let id: Int
+
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            view.identifier = NSUserInterfaceItemIdentifier("tab-\(id)")
+            return view
+        }
+
+        func updateNSView(_ nsView: NSView, context: Context) {}
+    }
+
+    private func marker(_ id: Int, in root: NSView) -> NSView? {
+        if root.identifier?.rawValue == "tab-\(id)", root.enclosingScrollView != nil { return root }
+        for child in root.subviews {
+            if let match = marker(id, in: child) { return match }
+        }
+        return nil
+    }
+
+    func testOverflowRevealsTheLatestSelectionAndLeavesSettledVisibleTabsStill() async throws {
+        let selection = Selection()
+        let tabs = (0..<12).map(Tab.init(id:))
+        let host = NSHostingView(rootView: Harness(selection: selection, tabs: tabs))
+        let window = NSWindow(contentRect: CGRect(x: -9000, y: -9000, width: 440, height: 40),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+        try await waitUntil("actual scroll view is not mounted") { self.marker(0, in: host) != nil }
+        let first = try XCTUnwrap(marker(0, in: host))
+        let scroll = try XCTUnwrap(first.enclosingScrollView)
+        func frame(_ id: Int) -> CGRect? {
+            guard let tab = marker(id, in: host) else { return nil }
+            return tab.convert(tab.bounds, to: scroll.contentView)
+        }
+        func visible(_ id: Int) -> Bool {
+            guard let rect = frame(id), rect.width > 90 else { return false }
+            let viewport = scroll.contentView.bounds
+            return rect.minX >= viewport.minX - 0.5 && rect.maxX <= viewport.maxX + 0.5
+        }
+        for id in [11, 0, 11, 0] {
+            selection.active = id
+            try await waitUntil("selected \(id) did not enter the viewport") { visible(id) }
+        }
+        try await waitUntil("first tab is not settled") { scroll.contentView.bounds.minX == 0 }
+        let before = scroll.contentView.bounds.minX
+        selection.active = 2
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(visible(2))
+        XCTAssertEqual(scroll.contentView.bounds.minX, before, accuracy: 0.5)
+        selection.active = 11
+        try await waitUntil("first reveal did not start") { scroll.contentView.bounds.minX > before }
+        let interrupted = try XCTUnwrap((0..<10).first(where: visible))
+        selection.active = interrupted
+        // The target is visible at the instant of selection even on the broken implementation.
+        // Check after the previous 0.2 s reveal, not just when visibility first becomes true.
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertTrue(visible(interrupted), "earlier animation hid the newly selected tab")
+    }
+
+    private struct Harness: View {
+        let selection: Selection
+        let tabs: [Tab]
+
+        var body: some View {
+            StandardTabStrip(tabs, activeID: selection.active, selectedFill: .gray,
+                             configuration: .init(tabWidth: 100...100, addButtonPlacement: .pinnedWhenOverflowing),
+                             onSelect: { selection.active = $0 }, onAdd: {},
+                             tabOverlay: { tab, _ in AnyView(Marker(id: tab.id)) }) { tab, _ in
+                Text("Tab \(tab.id)")
+            }
+        }
+    }
+}

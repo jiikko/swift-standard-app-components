@@ -14,16 +14,18 @@ final class StandardTabStripModelTests: XCTestCase {
     func test_全部見えているタブには送らない() {
         let model = StandardTabStripModel<Tab>()
         model.viewportWidth = 300
-        model.recordVisibleSpan(minX: 10, maxX: 90, for: 1)
+        model.recordScrollRow(CGRect(x: 0, y: 0, width: 600, height: 30))
+        model.recordTabSpan(10...90, for: 1)
         XCTAssertFalse(model.needsScroll(to: 1))
     }
 
     func test_端が切れているタブ_隠れているタブには送る() {
         let model = StandardTabStripModel<Tab>()
         model.viewportWidth = 300
-        model.recordVisibleSpan(minX: -20, maxX: 60, for: 1)
-        model.recordVisibleSpan(minX: 250, maxX: 330, for: 2)
-        model.recordVisibleSpan(minX: 400, maxX: 480, for: 3)
+        model.recordScrollRow(CGRect(x: 0, y: 0, width: 600, height: 30))
+        model.recordTabSpan(-20...60, for: 1)
+        model.recordTabSpan(250...330, for: 2)
+        model.recordTabSpan(400...480, for: 3)
         XCTAssertTrue(model.needsScroll(to: 1))
         XCTAssertTrue(model.needsScroll(to: 2))
         XCTAssertTrue(model.needsScroll(to: 3))
@@ -32,8 +34,42 @@ final class StandardTabStripModelTests: XCTestCase {
     func test_まだ測っていないタブ_見えている所の幅が分からないときは送る() {
         let model = StandardTabStripModel<Tab>()
         XCTAssertTrue(model.needsScroll(to: 1))
-        model.recordVisibleSpan(minX: 10, maxX: 90, for: 1)
+        model.recordTabSpan(10...90, for: 1)
         XCTAssertTrue(model.needsScroll(to: 1))
+    }
+
+    func testScrollingDoesNotRequireAnotherGeometryCallbackFromAnOffscreenTab() {
+        let model = StandardTabStripModel<Tab>()
+        model.viewportWidth = 300
+        model.recordTabSpan(8...108, for: 0)
+        model.recordScrollRow(CGRect(x: 0, y: 0, width: 1200, height: 30))
+        XCTAssertFalse(model.needsScroll(to: 0))
+        model.recordScrollRow(CGRect(x: -800, y: 0, width: 1200, height: 30))
+        XCTAssertTrue(model.needsScroll(to: 0))
+    }
+
+    func testOnlyTheLatestQueuedRevealMayScroll() async throws {
+        let model = StandardTabStripModel<Tab>()
+        var calls: [Int] = []
+        model.reveal(11) { calls.append($0) }
+        model.reveal(0) { calls.append($0) }
+        try await waitUntil("latest request did not execute") { calls.contains(0) }
+        XCTAssertEqual(calls, [0])
+    }
+
+    func testInFlightRevealConsidersBothCurrentAndDestinationViewports() async throws {
+        let model = StandardTabStripModel<Tab>()
+        model.viewportWidth = 412
+        model.recordScrollRow(CGRect(x: 0, y: 0, width: 1216, height: 30))
+        model.recordTabSpan(1108...1208, for: 11)
+        model.recordTabSpan(108...208, for: 1)
+        var calls: [Int] = []
+        model.reveal(11) { calls.append($0) }
+        try await waitUntil("first reveal did not start") { calls == [11] }
+        model.recordScrollRow(CGRect(x: -100, y: 0, width: 1216, height: 30))
+        XCTAssertFalse(model.needsScroll(to: 1))
+        model.reveal(1) { calls.append($0) }
+        try await waitUntil("new selection was left behind") { calls == [11, 1] }
     }
 
     // MARK: - 足したタブ
