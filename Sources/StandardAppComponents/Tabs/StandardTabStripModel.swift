@@ -32,10 +32,27 @@ final class StandardTabStripModel<Item: Identifiable> {
     private var displayedIDs: [Item.ID] = []
     /// 前に描いた consumer のタブ。閉じた直後 (consumer の一覧から抜けた後) も、縮めている間はこれで描く
     @ObservationIgnored private var renderedItems: [Item.ID: Item] = [:]
-    /// スクロールの見えている所に対するタブの左右の端と、見えている所の幅。選んだタブを送るかを決める。
-    /// スクロールのたびに変わるので観測しない (body を描き直させない)
-    @ObservationIgnored private var visibleSpans: [Item.ID: ClosedRange<CGFloat>] = [:]
+    // タブの位置は行の座標で保持する。スクロールで変わるのは行の表示位置だけ。
+    @ObservationIgnored private var tabSpans: [Item.ID: ClosedRange<CGFloat>] = [:]
+    @ObservationIgnored private var scrollRow: CGRect?
     @ObservationIgnored var viewportWidth: CGFloat = 0
+    @ObservationIgnored private var revealDestination: (id: Item.ID, expires: ContinuousClock.Instant)?
+    @ObservationIgnored private var revealRequest: UInt = 0
+
+    /// 動きがまだ残っているかもしれない送り
+    @ObservationIgnored private var recentReveals: [(id: Item.ID, start: ContinuousClock.Instant)] = []
+
+    private let now: () -> ContinuousClock.Instant
+    private let settle: @MainActor () async -> Void
+
+    /// - Parameter settle: 前のスクロールが止まるまでの待ち
+    init(
+        now: @escaping () -> ContinuousClock.Instant = { .now },
+        settle: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .milliseconds(300)) }
+    ) {
+        self.now = now
+        self.settle = settle
+    }
 
     /// 描く並び。閉じた直後の描画ではまだ `closingTabs` に入っていない (onChange は描画の後) ので、同じ見分けでここでも残す
     func entries(for items: [Item], collapses: Bool) -> [StandardTabClosing.Entry<Item.ID>] {
@@ -75,22 +92,75 @@ final class StandardTabStripModel<Item: Identifiable> {
         }
     }
 
-    /// タブの左右の端 (スクロールの見えている所の座標)
-    func recordVisibleSpan(minX: CGFloat, maxX: CGFloat, for id: Item.ID) {
-        guard minX <= maxX else { return }
-        visibleSpans[id] = minX...maxX
+    func recordTabSpan(_ span: ClosedRange<CGFloat>, for id: Item.ID) {
+        tabSpans[id] = span
     }
 
-    /// 選んだタブを見える所へ送るか。全部見えていれば送らない (押したタブの下で帯が動くと、ダブルクリックの 2 回目が
-    /// 隣のタブに当たる)。隠れている・一部が切れている・まだ測っていない (足した直後) なら送る
-    func needsScroll(to id: Item.ID) -> Bool {
-        guard let span = visibleSpans[id] else { return true }
-        return !Self.isFullyVisible(span, viewportWidth: viewportWidth)
+    func recordScrollRow(_ frame: CGRect) {
+        scrollRow = frame
+        if let destination = revealDestination, isAt(destinationOf: destination.id) {
+            revealDestination = nil
+        }
     }
 
-    static func isFullyVisible(_ span: ClosedRange<CGFloat>, viewportWidth: CGFloat) -> Bool {
-        // 端数の丸めで 0.5pt はみ出しても見えていると見る
-        viewportWidth > 0 && span.lowerBound >= -0.5 && span.upperBound <= viewportWidth + 0.5
+    private func isAt(destinationOf id: Item.ID) -> Bool {
+        guard let scrollRow, let end = destinationOffset(for: id) else { return false }
+        return abs(end + scrollRow.minX) <= 0.5
+    }
+
+    private func destinationOffset(for id: Item.ID) -> CGFloat? {
+        guard let scrollRow, let span = tabSpans[id], viewportWidth > 0 else { return nil }
+        // scrollTo(anchor: .center) は行の両端で止まる。
+        let centered = (span.lowerBound + span.upperBound - viewportWidth) / 2
+        return min(max(0, centered), max(0, scrollRow.width - viewportWidth))
+    }
+
+    func reveal(_ id: Item.ID?, scroll: @escaping @MainActor (Item.ID) -> Void) {
+        revealRequest &+= 1
+        let request = revealRequest
+        guard let id else { return }
+        Task { @MainActor in
+            guard self.revealRequest == request else { return }
+            // macOS 15 の SwiftUI は、動いている途中のスクロールに出した scrollTo を無視することがあり、帯は前の送り先で止まる
+            // (0.2 秒の動きに対し、0.26 秒後に出したものも無視された)。別のタブへの送りから間もないときだけ、止まった頃に見直して送り直す。
+            // 隠れているだけで送り直すと、利用者が自分でスクロールした帯を引き戻すので、前の送り先で止まっていることも確かめる。
+            let started = self.now()
+            self.recentReveals.removeAll { started >= $0.start.advanced(by: .milliseconds(500)) }
+            let previousIDs = self.recentReveals.map(\.id).filter { $0 != id }
+            if self.needsReveal(to: id) { self.startReveal(to: id, scroll: scroll) }
+            guard !previousIDs.isEmpty else { return }
+            for _ in 0..<3 {
+                await self.settle()
+                guard self.revealRequest == request, self.needsScroll(to: id) else { return }
+                if previousIDs.contains(where: self.isAt(destinationOf:)) { self.startReveal(to: id, scroll: scroll) }
+            }
+        }
+    }
+
+    private func startReveal(to id: Item.ID, scroll: (Item.ID) -> Void) {
+        let duration = 0.2
+        let start = now()
+        recentReveals.append((id, start))
+        revealDestination = (id, start.advanced(by: .seconds(duration)))
+        withAnimation(.easeOut(duration: duration)) {
+            scroll(id)
+        }
+    }
+
+    func needsReveal(to id: Item.ID) -> Bool {
+        if needsScroll(to: id) { return true }
+        // 利用者のスクロール等で予想の終点に着かない場合、以降のクリックを古い要求で動かさない。
+        guard let previous = revealDestination, previous.id != id, now() < previous.expires else { return false }
+        // 今見えていても、前のスクロールの終点で隠れる (または終点が未計測) なら向け直す。
+        return destinationOffset(for: previous.id).map { needsScroll(to: id, at: $0) } ?? true
+    }
+
+    /// 帯が `offset` (省くと今の位置) にあるとき、タブが隠れているか。全部見えていれば送らない (押したタブの下で帯が動くと、
+    /// ダブルクリックの 2 回目が隣のタブに当たる)。まだ測っていない (足した直後) ときも true にして送る
+    func needsScroll(to id: Item.ID, at offset: CGFloat? = nil) -> Bool {
+        guard let span = tabSpans[id], let scrollRow, viewportWidth > 0 else { return true }
+        let left = offset ?? -scrollRow.minX
+        return span.lowerBound < left - 0.5 || span.upperBound > left + viewportWidth + 0.5
     }
 
     /// 足したタブの出す動きが終わった
@@ -134,7 +204,8 @@ final class StandardTabStripModel<Item: Identifiable> {
         }
         renderedItems = nextItems
         widths = widths.filter { liveIDSet.contains($0.key) || closingTabs[$0.key] != nil }
-        visibleSpans = visibleSpans.filter { liveIDSet.contains($0.key) }
+        tabSpans = tabSpans.filter { liveIDSet.contains($0.key) }
+        if let revealDestination, !liveIDSet.contains(revealDestination.id) { self.revealDestination = nil }
         appearingIDs = appearingIDs.filter { liveIDSet.contains($0) }
         if let draggingID, !liveIDSet.contains(draggingID) {
             resetDrag()

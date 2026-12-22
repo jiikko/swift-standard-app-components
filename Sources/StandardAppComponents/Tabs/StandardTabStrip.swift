@@ -31,6 +31,7 @@ public struct StandardTabStrip<Item: Identifiable, Label: View>: View {
     private let slots: Slots
     private let label: (Item, StandardTabState) -> Label
 
+    @Namespace private var scrollRowSpace
     @State private var model = StandardTabStripModel<Item>()
 
     /// - Parameters:
@@ -158,7 +159,11 @@ public struct StandardTabStrip<Item: Identifiable, Label: View>: View {
     ) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                tabRow(entries: entries, appearing: appearing, includesTrailingControls: includesTrailingControls)
+                tabRow(entries: entries, appearing: appearing, includesTrailingControls: includesTrailingControls, rowSpace: scrollRowSpace)
+                    .coordinateSpace(name: scrollRowSpace)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { frame in
+                        model.recordScrollRow(frame)
+                    }
             }
             // .hidden にしない: システムの設定が「スクロールバーを常に表示」(マウスをつないだときの既定) だと .hidden は効かず、
             // タブの下に横のスクロールバーが出て、帯が太り、選んでいるタブと本体の間が切れる (obaket issue 1337 の実アプリで確認)
@@ -183,13 +188,13 @@ public struct StandardTabStrip<Item: Identifiable, Label: View>: View {
     }
 
     private func tabRow(
-        entries: [StandardTabClosing.Entry<Item.ID>], appearing: Set<Item.ID>, includesTrailingControls: Bool
+        entries: [StandardTabClosing.Entry<Item.ID>], appearing: Set<Item.ID>, includesTrailingControls: Bool, rowSpace: Namespace.ID? = nil
     ) -> some View {
         HStack(spacing: 0) {
             ForEach(Array(entries.enumerated()), id: \.element.id) { position, entry in
                 Group {
                     if let index = entry.liveIndex {
-                        tab(items[index], separatorAfter: showsSeparator(after: position, in: entries))
+                        tab(items[index], separatorAfter: showsSeparator(after: position, in: entries), rowSpace: rowSpace)
                             .id(entry.id)
                     } else if let closing = model.closingTab(id: entry.id, fallbackWidth: configuration.tabWidth.lowerBound) {
                         StandardClosingTabChrome(
@@ -244,7 +249,7 @@ public struct StandardTabStrip<Item: Identifiable, Label: View>: View {
         )
     }
 
-    private func tab(_ item: Item, separatorAfter: Bool) -> some View {
+    private func tab(_ item: Item, separatorAfter: Bool, rowSpace: Namespace.ID?) -> some View {
         let id = item.id
         let tabState = state(for: item)
         let showsClose = actions.onClose != nil && actions.canClose(item, tabState)
@@ -266,14 +271,7 @@ public struct StandardTabStrip<Item: Identifiable, Label: View>: View {
         ) {
             actions.onClose?(id)
         }
-        // 幅を覚えておく (ドラッグの前後を hover の位置で決める・閉じたタブを縮め始める幅)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-            model.recordWidth(width, for: id)
-        }
-        // スクロールの見えている所に対する左右の端 (選んだタブを送るかを決める)
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { frame in
-            model.recordVisibleSpan(minX: frame.minX, maxX: frame.maxX, for: id)
-        }
+        .modifier(TabMeasurement(id: id, rowSpace: rowSpace, model: model))
         .contentShape(Rectangle())
         .onTapGesture {
             // 取り消されたドラッグの状態が残っていたら、ここで片付けてから選ぶ (この 1 回のクリックも選択に使う)
@@ -308,14 +306,7 @@ public struct StandardTabStrip<Item: Identifiable, Label: View>: View {
     }
 
     private func scrollToActive(_ proxy: ScrollViewProxy) {
-        guard let activeID else { return }
-        Task { @MainActor in
-            // 全部見えているタブでは帯を動かさない (`StandardTabStripModel.needsScroll`)
-            guard model.needsScroll(to: activeID) else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                proxy.scrollTo(activeID, anchor: .center)
-            }
-        }
+        model.reveal(activeID) { proxy.scrollTo($0, anchor: .center) }
     }
 
     // MARK: - 型
@@ -335,6 +326,26 @@ public struct StandardTabStrip<Item: Identifiable, Label: View>: View {
         let tabOverlay: (@MainActor (Item, StandardTabState) -> AnyView)?
         let trailingAccessory: (@MainActor () -> AnyView)?
         let contextMenu: (@MainActor (Item) -> AnyView)?
+    }
+}
+
+private struct TabMeasurement<Item: Identifiable>: ViewModifier {
+    let id: Item.ID
+    let rowSpace: Namespace.ID?
+    let model: StandardTabStripModel<Item>
+
+    func body(content: Content) -> some View {
+        content
+            // 幅を覚えておく (ドラッグの前後を hover の位置で決める・閉じたタブを縮め始める幅)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                model.recordWidth(width, for: id)
+            }
+            // 非スクロール側の ViewThatFits 候補は、スクロールする帯の座標に混ぜない。
+            .onGeometryChange(for: CGRect?.self) { geometry in
+                rowSpace.map { geometry.frame(in: .named($0)) }
+            } action: { frame in
+                if let frame { model.recordTabSpan(frame.minX...frame.maxX, for: id) }
+            }
     }
 }
 
