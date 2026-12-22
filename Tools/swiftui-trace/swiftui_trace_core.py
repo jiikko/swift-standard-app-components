@@ -22,6 +22,7 @@ import fcntl
 import itertools
 import json
 import os
+import select
 import signal
 import statistics
 import subprocess
@@ -30,13 +31,14 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 
 SCHEMA = "swiftui-updates"
 REQUIRED = ("duration", "update-type", "module", "view-name", "description")
 STEP_INTERVAL = 0.2
 START_TIMEOUT = 60
 SAVE_TIMEOUT = 300
+EXPORT_STALL = 300    # export から何も届かないと諦める秒数。全体の長さは更新の数で何倍にもなるので、上限を置かない
 TOP_CAUSES = 10       # 表示する数
 SAVED_CAUSES = 100    # run ごとに残す数
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -109,8 +111,49 @@ def uninterrupted():
 
 # --- export の XML の集計 ---
 
-def summarize_xml(path: Path) -> dict:
-    """swiftui-updates の export を、(種類・module・view) ごとの回数と時間 (ns) にする。
+class WithoutEventLists:
+    """export の XML から、cause-set (downstream-events の列) の中身を捨てて読む。
+
+    その更新が起こした更新の番号が 1 行に数万件並び、XML の大半を占める (2026-12-22 の実測で 6.35 GB のうち約 5.6 GB)。集計には使わず、
+    xctrace には列を選ぶ引数が無い。タグは残す (後の行が ref で指す)。
+    """
+
+    OPEN, CLOSE = b"<cause-set", b"</cause-set>"
+
+    def __init__(self, source: Callable[[], bytes]):
+        self.source = source  # 終わりにだけ空を返す
+        self.rest = b""
+        self.skipping = self.ended = False
+
+    def read(self, _size: int = -1) -> bytes:
+        while not self.ended:
+            data = self.source()
+            self.ended = not data
+            text, at, kept = self.rest + data, 0, []
+            while True:
+                if self.skipping:
+                    close = text.find(self.CLOSE, at)
+                    if close < 0:  # 終わりのタグが切れ目にまたがりうる分だけ残す
+                        at = max(at, len(text) - len(self.CLOSE))
+                        break
+                    at, self.skipping = close, False
+                start = text.find(self.OPEN, at)
+                end = text.find(b">", start) if start >= 0 else -1
+                if end < 0:
+                    to = start if start >= 0 else len(text) if self.ended else max(at, len(text) - len(self.OPEN))
+                    kept.append(text[at:to])
+                    at = to
+                    break
+                kept.append(text[at:end + 1])
+                at, self.skipping = end + 1, text[end - 1:end] != b"/"
+            self.rest = text[at:]
+            if any(kept):
+                return b"".join(kept)
+        return b""
+
+
+def summarize_xml(source: WithoutEventLists, path: Path) -> dict:
+    """swiftui-updates の export を、(種類・module・view) ごとの回数と時間 (ns) にする。path は失敗の説明に使う。
 
     xctrace の XML は、同じ値を 2 度目から `<x ref="ID"/>` で書く。行を捨てても参照先の値は残しておく。
     """
@@ -121,7 +164,7 @@ def summarize_xml(path: Path) -> dict:
     updates: dict[tuple[str, str, str], list[int]] = {}
     causes: dict[str, int] = {}
     try:
-        for event, el in ET.iterparse(path, events=("start", "end")):
+        for event, el in ET.iterparse(source, events=("start", "end")):
             if event == "start":
                 if el.tag == "node":
                     node, columns = el, []
@@ -384,16 +427,59 @@ def record_once(app: App, session: Session, scenario: str, trace: Path, seconds:
         with uninterrupted():
             for child in children:
                 stop_child(child)
-    export = trace.with_suffix(".xml")
-    try:
-        output(["xcrun", "xctrace", "export", "--input", trace, "--output", export, "--xpath",
-                f'/trace-toc/run[@number="1"]/data/table[@schema="{SCHEMA}"]'], "xctrace export", timeout=SAVE_TIMEOUT)
-        result = summarize_xml(export)
-    finally:
-        export.unlink(missing_ok=True)
+    result = summarize_trace(trace)
     if result["rows"] == 0:
         raise Failure(f"no SwiftUI updates were recorded in {trace} (what to try next: {app.issue}): {tail(log)}", 3)
     return result
+
+
+def arriving(pipe: BinaryIO):
+    """pipe に届いた分を順に返す。長くかかるので、1 分ごとに量を知らせる"""
+    total, told = 0, time.monotonic()
+    while True:
+        if not select.select([pipe], [], [], EXPORT_STALL)[0]:
+            raise Failure(f"xctrace export sent nothing for {EXPORT_STALL}s")
+        data = os.read(pipe.fileno(), 1 << 20)
+        if not data:
+            return
+        total += len(data)
+        if time.monotonic() - told >= 60:
+            told = time.monotonic()
+            note(f"still exporting ({total / 1e9:.1f} GB so far). A recording with many updates can take 10 minutes")
+        yield data
+
+
+def check_export(exporter: subprocess.Popen, errors: BinaryIO) -> None:
+    try:
+        exporter.wait(60)
+    except subprocess.TimeoutExpired:
+        raise Failure("xctrace export did not exit after its output ended") from None
+    if exporter.returncode != 0:
+        errors.seek(0)
+        raise Failure(f"xctrace export (rc {exporter.returncode}): {errors.read().decode(errors='replace').strip()}")
+
+
+def summarize_trace(trace: Path) -> dict:
+    """export を、ファイルに置かずに届いた分から集計する"""
+    with tempfile.TemporaryFile() as errors:
+        exporter = subprocess.Popen(
+            ["xcrun", "xctrace", "export", "--input", str(trace), "--xpath", f'/trace-toc/run[@number="1"]/data/table[@schema="{SCHEMA}"]'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
+        try:
+            data = arriving(exporter.stdout)
+            source = WithoutEventLists(lambda: next(data, b""))
+            try:
+                result = summarize_xml(source, trace)
+            except Failure:
+                if source.ended:  # 途中で落ちた export は、切れた XML としても見える。元の理由があればそちらを出す
+                    check_export(exporter, errors)
+                raise
+            check_export(exporter, errors)
+            return result
+        finally:
+            with uninterrupted():
+                stop_child(exporter)
+                exporter.stdout.close()
 
 
 def tail(log: Path) -> str:
@@ -451,7 +537,8 @@ def cmd_record(app: App, args) -> None:
 
 def cmd_summarize(args) -> None:
     try:
-        result = summarize_xml(Path(args.xml))
+        with open(args.xml, "rb") as file:
+            result = summarize_xml(WithoutEventLists(lambda: file.read(1 << 20)), Path(args.xml))
     except OSError as error:
         raise Failure(f"could not read {args.xml}: {error}", 2) from error
     if result["rows"] == 0:

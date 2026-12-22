@@ -18,8 +18,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CORE = HERE / "swiftui_trace_core.py"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+import swiftui_trace_core as core  # noqa: E402
 
-COLUMNS = ("start", "duration", "update-type", "description", "module", "view-name", "root-causes")
+COLUMNS = ("start", "duration", "update-type", "description", "module", "view-name", "root-causes", "downstream-events")
 
 
 def table(rows: str, columns=COLUMNS, schema="swiftui-updates") -> str:
@@ -29,9 +32,9 @@ def table(rows: str, columns=COLUMNS, schema="swiftui-updates") -> str:
 
 # 2 行目は値を ref で書く。3 行目は記録の前に作られた view (名前が無いので description で数える)
 ROWS = """
-<row><t id="1" fmt="0:01">10</t><d id="2" fmt="1.00 ms">1000000</d><s id="3" fmt="View Body Updates">b</s><s id="4" fmt="Body&lt;Row&gt;">x</s><s id="5" fmt="App"/><s id="6" fmt="RowView"/><s id="7" fmt="State change"/></row>
-<row><t id="8">20</t><d id="9">3000000</d><s ref="3"/><s ref="4"/><s ref="5"/><s ref="6"/><s ref="7"/></row>
-<row><t id="10">30</t><d ref="2"/><s ref="3"/><s id="11" fmt="Body&lt;Old&gt;"/><s id="12" fmt="&lt;unknown&gt;"/><s id="13" fmt="[unknown view: created before tracing started?]"/><sentinel/></row>
+<row><t id="1" fmt="0:01">10</t><d id="2" fmt="1.00 ms">1000000</d><s id="3" fmt="View Body Updates">b</s><s id="4" fmt="Body&lt;Row&gt;">x</s><s id="5" fmt="App"/><s id="6" fmt="RowView"/><s id="7" fmt="State change"/><cause-set id="14" fmt="2 events"><uint64 id="15" fmt="7">7</uint64><uint64 ref="15"/></cause-set></row>
+<row><t id="8">20</t><d id="9">3000000</d><s ref="3"/><s ref="4"/><s ref="5"/><s ref="6"/><s ref="7"/><cause-set ref="14"/></row>
+<row><t id="10">30</t><d ref="2"/><s ref="3"/><s id="11" fmt="Body&lt;Old&gt;"/><s id="12" fmt="&lt;unknown&gt;"/><s id="13" fmt="[unknown view: created before tracing started?]"/><sentinel/><cause-set id="16" fmt="0 events"/></row>
 """
 
 FAKE_APP = """#!/usr/bin/env python3
@@ -41,6 +44,7 @@ import os, sys, time
 from pathlib import Path
 sys.dont_write_bytecode = True
 import swiftui_trace_core as core
+core.EXPORT_STALL = float(os.environ.get("EXPORT_STALL", "60"))
 def log(*words):
     with open(os.environ["STUB_WORK"] + "/session.log", "a") as f: print(*words, file=f)
 class Fake(core.Session):
@@ -83,7 +87,12 @@ elif name == "xcrun" and args[1] == "record":
     Path(args[args.index("--output") + 1]).mkdir()
     if mode == "empty": print("[Warning] Trace file had no SwiftUI data")
 elif name == "xcrun" and args[1] == "export":
-    Path(args[args.index("--output") + 1]).write_text((work / ("empty.xml" if mode == "empty" else "rows.xml")).read_text())
+    xml = (work / ("empty.xml" if mode == "empty" else "rows.xml")).read_text()
+    (work / "exporter.pid").write_text(str(os.getpid()))
+    if mode == "export-fails": print(xml[:-60], flush=True); sys.exit("the trace is broken")
+    if mode == "export-fails-late": print(xml, flush=True); sys.exit("the trace is broken")
+    if mode == "export-stalls": print(xml[:-60], flush=True); time.sleep(60)
+    print(xml)
 elif name == "git": print("" if "status" in args else "a" * 40)
 else: print(name + " 1")
 """
@@ -142,6 +151,20 @@ class SwiftUITraceCoreTest(unittest.TestCase):
         updates = {u["view"]: (u["count"], u["totalNs"], u["maxNs"]) for u in result["updates"]}
         self.assertEqual(updates, {"RowView": (2, 4000000, 3000000), "Body<Old>": (1, 1000000, 1000000)})
         self.assertEqual(result["causes"], {"State change": 2})
+
+    def test_drops_the_event_lists_wherever_the_input_is_cut(self):
+        xml = table(ROWS).encode()
+        expected = xml.replace(b'<uint64 id="15" fmt="7">7</uint64><uint64 ref="15"/>', b"")
+        self.assertLess(len(expected), len(xml))
+        for size in range(1, len(xml) + 1):
+            pieces = iter([xml[i:i + size] for i in range(0, len(xml), size)])
+            reader = core.WithoutEventLists(lambda pieces=pieces: next(pieces, b""))
+            self.assertEqual(b"".join(iter(reader.read, b"")), expected, size)
+
+    def test_an_input_cut_inside_an_event_list_is_an_error(self):
+        xml = table(ROWS)
+        for end in ("<cause-se", '<cause-set id="14"', '<uint64 id="15"', "</cause-se"):
+            self.assertEqual(self.summarize(xml[:xml.index(end) + len(end)]).returncode, 1, end)
 
     def test_keeps_only_the_most_frequent_causes(self):
         rows = "".join(ROWS.replace('fmt="State change"', f'fmt="cause {i:03}"') for i in range(101)) + ROWS
@@ -307,6 +330,23 @@ class SwiftUITraceCoreTest(unittest.TestCase):
                     os.kill(int(pid_file.read_text()), 0)
                 self.assertEqual(self.lines("session.log")[-1], "close")
 
+    def test_a_termination_signal_stops_the_export_too(self):
+        self.env["STUB_MODE"] = "export-stalls"
+        tool = subprocess.Popen([sys.executable, str(self.script), "record", "one", "--runs", "1", "--seconds", "1", "--out", str(self.work / "out")],
+                                env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(tool.wait)
+        self.addCleanup(tool.kill)
+        pid_file = self.work / "exporter.pid"
+        deadline = time.monotonic() + 30
+        while not (pid_file.exists() and pid_file.read_text()):
+            self.assertLess(time.monotonic(), deadline, "the export did not start")
+            time.sleep(0.01)
+        tool.send_signal(signal.SIGTERM)
+        self.assertEqual(tool.wait(30), 1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+        self.assertEqual(self.lines("session.log")[-1], "close")
+
     def test_a_manual_recording_operates_nothing_and_says_when_to_start(self):
         done = self.record(runs=2, scenario="manual")
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -318,6 +358,9 @@ class SwiftUITraceCoreTest(unittest.TestCase):
         cases = [
             ({"STUB_MODE": "empty"}, 3, "no SwiftUI data"),
             ({"STUB_MODE": "refused"}, 1, "cannot attach"),
+            ({"STUB_MODE": "export-fails"}, 1, "xctrace export (rc 1): the trace is broken"),
+            ({"STUB_MODE": "export-fails-late"}, 1, "xctrace export (rc 1): the trace is broken"),
+            ({"STUB_MODE": "export-stalls", "EXPORT_STALL": "0.3"}, 1, "sent nothing for 0.3s"),
             ({"RUN_2_SECONDS": "1.5"}, 2, "did not fit"),
         ]
         for change, code, message in cases:
