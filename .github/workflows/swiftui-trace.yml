@@ -1,0 +1,25 @@
+name: swiftui-trace
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "Tools/swiftui-trace/**"
+      - ".github/workflows/swiftui-trace.yml"
+  pull_request:
+    paths:
+      - "Tools/swiftui-trace/**"
+      - ".github/workflows/swiftui-trace.yml"
+
+concurrency:
+  group: swiftui-trace-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # xctrace もアプリも偽物に差し替えるので macOS は要らない
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: self-test
+        run: Tools/swiftui-trace/swiftui-trace-core-test

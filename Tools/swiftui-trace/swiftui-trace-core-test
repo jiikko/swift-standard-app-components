@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""swiftui_trace_core の自己テスト。アプリも Instruments も起動しない (Linux でも回る)。
+
+検出しない形: 本物の xctrace の引数の解釈・export の形・列の名前。stub の XML は作った値で、本物の export の列の一部だけを持つ。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CORE = HERE / "swiftui_trace_core.py"
+
+COLUMNS = ("start", "duration", "update-type", "description", "module", "view-name", "root-causes")
+
+
+def table(rows: str, columns=COLUMNS, schema="swiftui-updates") -> str:
+    cols = "".join(f"<col><mnemonic>{c}</mnemonic><name>{c}</name></col>" for c in columns)
+    return f'<?xml version="1.0"?>\n<trace-query-result><node><schema name="{schema}">{cols}</schema>{rows}</node></trace-query-result>'
+
+
+# 2 行目は値を ref で書く。3 行目は記録の前に作られた view (名前が無いので description で数える)
+ROWS = """
+<row><t id="1" fmt="0:01">10</t><d id="2" fmt="1.00 ms">1000000</d><s id="3" fmt="View Body Updates">b</s><s id="4" fmt="Body&lt;Row&gt;">x</s><s id="5" fmt="App"/><s id="6" fmt="RowView"/><s id="7" fmt="State change"/></row>
+<row><t id="8">20</t><d id="9">3000000</d><s ref="3"/><s ref="4"/><s ref="5"/><s ref="6"/><s ref="7"/></row>
+<row><t id="10">30</t><d ref="2"/><s ref="3"/><s id="11" fmt="Body&lt;Old&gt;"/><s id="12" fmt="&lt;unknown&gt;"/><s id="13" fmt="[unknown view: created before tracing started?]"/><sentinel/></row>
+"""
+
+FAKE_APP = """#!/usr/bin/env python3
+# fake の使い方
+# ---
+import os, sys, time
+from pathlib import Path
+sys.dont_write_bytecode = True
+import swiftui_trace_core as core
+def log(*words):
+    with open(os.environ["STUB_WORK"] + "/session.log", "a") as f: print(*words, file=f)
+class Fake(core.Session):
+    pid, build = 4242, "build-1"
+    def __init__(self, args):
+        self.configuration = "-O" if args.optimized else "Debug"
+        if args.optimized: self.commit, self.dirty = "built", True
+    def prepare(self, scenario): log("prepare", scenario); return "view-1"
+    runs = 0
+    def run(self, scenario):
+        log("run", scenario)
+        self.runs += 1
+        time.sleep(float(os.environ.get(f"RUN_{self.runs}_SECONDS", "0")))
+        return "3 taps"
+    def close(self):
+        log("closing")
+        time.sleep(float(os.environ.get("CLOSE_SECONDS", "0")))
+        log("close")
+sys.exit(core.main(core.App(root=Path(__file__).parent, script=Path(__file__), notify_prefix="test",
+                            add_record_arguments=lambda parser: parser.add_argument("--optimized", action="store_true"),
+                            scenarios=("one",), connect=Fake, issue="issue 1", doc="doc.md")))
+"""
+
+STUB = """#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+work = Path(os.environ["STUB_WORK"])
+name, args, mode = Path(sys.argv[0]).name, sys.argv[1:], os.environ.get("STUB_MODE", "")
+with (work / "calls.log").open("a") as f: print(name, *args, file=f)
+if name == "notifyutil":
+    while not (work / "started").exists(): time.sleep(0.01)
+    (work / "started").unlink()
+elif name == "pgrep": sys.exit(0 if mode == "running" else 1)
+elif name == "xcrun" and args[1] == "record":
+    if mode == "refused": print("cannot attach"); sys.exit(2)
+    (work / "recorder.pid").write_text(str(os.getpid()))
+    (work / "started").touch()
+    time.sleep(int(args[args.index("--time-limit") + 1][:-1]))
+    Path(args[args.index("--output") + 1]).mkdir()
+    if mode == "empty": print("[Warning] Trace file had no SwiftUI data")
+elif name == "xcrun" and args[1] == "export":
+    Path(args[args.index("--output") + 1]).write_text((work / ("empty.xml" if mode == "empty" else "rows.xml")).read_text())
+elif name == "git": print("" if "status" in args else "a" * 40)
+else: print(name + " 1")
+"""
+
+
+class SwiftUITraceCoreTest(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp(prefix="swiftui-trace=")).resolve()
+        self.addCleanup(shutil.rmtree, self.work, True)
+        shutil.copy(CORE, self.work)
+        self.script = self.work / "fake"
+        self.script.write_text(FAKE_APP)
+        stubs = self.work / "stubs"
+        stubs.mkdir()
+        for name in ("xcrun", "notifyutil", "pgrep", "git", "xcodebuild", "sw_vers", "sysctl"):
+            (stubs / name).write_text(STUB.replace("/usr/bin/env python3", sys.executable))
+            (stubs / name).chmod(0o755)
+        (self.work / "rows.xml").write_text(table(ROWS))
+        (self.work / "empty.xml").write_text(table(""))
+        self.env = dict(os.environ, PATH=f"{stubs}:{os.environ['PATH']}", STUB_WORK=str(self.work), TMPDIR=str(self.work))
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, str(self.script), *map(str, args)], env=self.env, text=True,
+                              capture_output=True, timeout=120, check=False)
+
+    def record(self, *extra, runs=1, seconds=1, scenario="one"):
+        return self.run_tool("record", scenario, "--runs", runs, "--seconds", seconds, "--out", self.work / "out", *extra)
+
+    def lines(self, name):
+        log = self.work / name
+        return log.read_text().splitlines() if log.exists() else []
+
+    def summarize(self, xml):
+        path = self.work / "in.xml"
+        path.write_text(xml)
+        return self.run_tool("summarize", path)
+
+    def fake_record(self, name, count, **changes):
+        meta = {"scenario": "one", "operation": "3 taps", "seconds": 20, "stepInterval": 0.2, "configuration": "Debug", "view": "v", "build": name,
+                "commit": "b" * 40, "dirty": False, "xcode": "X", "macos": "27", "model": "M", "runs": []}
+        for n in count:
+            meta["runs"].append({"rows": n, "causes": {}, "causeKinds": 0, "updates": [
+                {"type": "Body", "module": "App", "view": "Row", "count": n, "totalNs": n * 1000000, "maxNs": 1000000}]})
+        meta.update(changes)
+        (self.work / name).mkdir()
+        (self.work / name / "summary.json").write_text(json.dumps(meta))
+        return self.work / name
+
+    # --- 集計 ---
+
+    def test_resolves_refs_and_names_views_created_before_the_recording_by_description(self):
+        done = self.summarize(table(ROWS))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        self.assertEqual(result["rows"], 3)
+        updates = {u["view"]: (u["count"], u["totalNs"], u["maxNs"]) for u in result["updates"]}
+        self.assertEqual(updates, {"RowView": (2, 4000000, 3000000), "Body<Old>": (1, 1000000, 1000000)})
+        self.assertEqual(result["causes"], {"State change": 2})
+
+    def test_keeps_only_the_most_frequent_causes(self):
+        rows = "".join(ROWS.replace('fmt="State change"', f'fmt="cause {i:03}"') for i in range(101)) + ROWS
+        result = json.loads(self.summarize(table(rows + ROWS)).stdout)
+        self.assertEqual(result["causes"], {"State change": 4, **{f"cause {i:03}": 2 for i in range(99)}})
+        self.assertEqual(result["causeKinds"], 102)
+
+    def test_shows_in_how_many_runs_a_cause_was_seen_and_folds_repeats(self):
+        a = self.fake_record("a", [1, 1])
+        meta = json.loads((a / "summary.json").read_text())
+        meta["runs"][0]["causes"] = {"State, State, State, Row": 5, "x" * 200 + "head": 3, "x" * 200 + "tail": 2}
+        meta["runs"][1]["causes"] = {"State, State, State, Row": 4}
+        (a / "summary.json").write_text(json.dumps(meta))
+        shown = self.run_tool("show", a).stdout
+        self.assertIn("- 9 (2/2 run): State ×3, Row", shown)
+        self.assertIn("- 3 (1/2 run): ", shown)
+        self.assertIn("head\n", shown)
+        self.assertIn("tail\n", shown)
+
+    def test_an_empty_table_is_not_a_success(self):
+        self.assertEqual(self.summarize(table("")).returncode, 3)
+        self.assertEqual(self.summarize("<trace-query-result/>").returncode, 3)
+
+    def test_an_unknown_shape_fails_instead_of_counting_wrong(self):
+        renamed = tuple("elapsed" if c == "duration" else c for c in COLUMNS)
+        done = self.summarize(table(ROWS, columns=renamed))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("elapsed", done.stderr)
+        self.assertEqual(self.summarize(table(ROWS, columns=(*COLUMNS, "extra"))).returncode, 1)
+        self.assertEqual(self.summarize(table(ROWS.replace('ref="6"', 'ref="99"'))).returncode, 1)
+        self.assertEqual(self.summarize(table(ROWS, schema="time-profile")).returncode, 1)
+        self.assertEqual(self.summarize("<trace-query-result>").returncode, 1)
+
+    def test_a_file_that_cannot_be_read_is_a_usage_error_without_a_traceback(self):
+        for path in (self.work / "none.xml", self.work):
+            done = self.run_tool("summarize", path)
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn("could not read", done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+
+    def test_the_table_can_be_ordered_by_count(self):
+        a = self.fake_record("a", [1])
+        meta = json.loads((a / "summary.json").read_text())
+        often = {"type": "Body", "module": "App", "view": "Often", "count": 99, "totalNs": 5, "maxNs": 1}
+        meta["runs"][0]["updates"].append(often)
+        (a / "summary.json").write_text(json.dumps(meta))
+        for sort, first in (("ms", "Row"), ("count", "Often")):
+            shown = self.run_tool("show", a, "--top", 1, "--sort", sort).stdout
+            self.assertIn(f"| Body | App | {first} |", shown)
+            self.assertEqual(shown.count("| Body |"), 1)
+        self.assertIn("| Often |", self.run_tool("compare", a, self.fake_record("b", [1]), "--top", 1, "--sort", "count").stdout)
+
+    def test_output_cut_by_a_pipe_is_not_an_error(self):
+        a = self.fake_record("a", [1])
+        meta = json.loads((a / "summary.json").read_text())
+        meta["runs"][0]["updates"][0]["view"] = "x" * 200000
+        (a / "summary.json").write_text(json.dumps(meta))
+        done = subprocess.run(f"'{sys.executable}' '{self.script}' show '{a}' | head -n 1", shell=True, env=self.env, text=True,
+                              capture_output=True, timeout=60, check=False)
+        self.assertEqual(done.stderr, "")
+
+    # --- 比較 ---
+
+    def test_compare_marks_only_ranges_that_do_not_overlap(self):
+        a = self.fake_record("a", [10, 12])
+        apart = self.run_tool("compare", a, self.fake_record("b", [3, 5]))
+        self.assertEqual(apart.returncode, 0, apart.stderr)
+        self.assertIn("11 [10–12] | 4 [3–5] *", apart.stdout)
+        self.assertNotIn("同じビルド", apart.stdout)
+        overlap = self.run_tool("compare", a, self.fake_record("c", [11, 14]))
+        self.assertIn("12.5 [11–14] |", overlap.stdout)
+        self.assertNotIn("] *", overlap.stdout)
+
+    def test_compare_says_when_both_records_are_of_the_same_build(self):
+        done = self.run_tool("compare", self.fake_record("a", [10]), self.fake_record("b", [10], build="a"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("同じビルド", done.stdout)
+
+    def test_compare_warns_when_the_spread_is_unknown(self):
+        few = self.run_tool("compare", self.fake_record("a", [10, 11, 12, 13, 14]), self.fake_record("b", [3, 4, 5, 6]))
+        self.assertIn("5 回より少なく", few.stdout)
+        self.assertNotIn("5 回より少なく", self.run_tool("compare", self.work / "a", self.fake_record("c", [3, 4, 5, 6, 7])).stdout)
+
+    def test_a_record_of_another_version_is_refused_without_a_traceback(self):
+        a = self.fake_record("a", [10])
+        meta = json.loads((a / "summary.json").read_text())
+        del meta["view"]
+        (a / "summary.json").write_text(json.dumps(meta))
+        for args in (("show", a), ("compare", a, self.fake_record("b", [10]))):
+            done = self.run_tool(*args)
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn("has no view", done.stderr)
+
+    def test_compare_refuses_records_taken_under_different_conditions(self):
+        a = self.fake_record("a", [10])
+        for i, change in enumerate(({"configuration": "Release"}, {"macos": "28"}, {"scenario": "two"}, {"seconds": 5}, {"view": "w"})):
+            done = self.run_tool("compare", a, self.fake_record(f"b{i}", [10], **change))
+            self.assertEqual(done.returncode, 2, change)
+            self.assertIn(next(iter(change)), done.stderr)
+
+    # --- 記録 ---
+
+    def test_records_the_app_each_run_and_keeps_no_export(self):
+        done = self.record(runs=2)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        meta = json.loads((self.work / "out/summary.json").read_text())
+        self.assertEqual([r["rows"] for r in meta["runs"]], [3, 3])
+        self.assertEqual((meta["build"], meta["view"], meta["dirty"], meta["configuration"]), ("build-1", "view-1", False, "Debug"))
+        records = [line for line in self.lines("calls.log") if line.startswith("xcrun xctrace record")]
+        self.assertEqual(len(records), 2)
+        self.assertTrue(all("--attach 4242 " in line for line in records))
+        # 記録の外の 1 回 + 記録ごとに 1 回
+        self.assertEqual(self.lines("session.log"), ["prepare one"] + ["run one"] * 3 + ["closing", "close"])
+        self.assertEqual(list((self.work / "out").glob("*.xml")), [])
+        self.assertIn("RowView", done.stdout)
+        self.assertIn("1 回の記録: 3 taps", done.stdout)
+        self.assertEqual(self.run_tool("show", self.work / "out").stdout, done.stdout)
+
+    def test_the_app_can_add_its_own_arguments_to_record(self):
+        self.assertEqual(self.record("--optimized").returncode, 0)
+        meta = json.loads((self.work / "out/summary.json").read_text())
+        self.assertEqual((meta["configuration"], meta["commit"], meta["dirty"]), ("-O", "built", True))
+
+    def test_a_termination_signal_stops_the_recorder_and_closes_the_session(self):
+        pid_file = self.work / "recorder.pid"
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number):
+                pid_file.unlink(missing_ok=True)
+                tool = subprocess.Popen(
+                    [sys.executable, str(self.script), "record", "one", "--runs", "1", "--seconds", "60", "--out", str(self.work / number.name)],
+                    env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.addCleanup(tool.wait)
+                self.addCleanup(tool.kill)
+                deadline = time.monotonic() + 30
+                while not (pid_file.exists() and pid_file.read_text()):
+                    self.assertLess(time.monotonic(), deadline, "the recorder did not start")
+                    time.sleep(0.01)
+                tool.send_signal(number)
+                self.assertEqual(tool.wait(30), 1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid_file.read_text()), 0)
+                self.assertEqual(self.lines("session.log")[-1], "close")
+
+    def test_a_manual_recording_operates_nothing_and_says_when_to_start(self):
+        done = self.record(runs=2, scenario="manual")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.lines("session.log"), ["prepare manual", "closing", "close"])
+        self.assertEqual(done.stderr.count("Do the operation now"), 2)
+        self.assertIn("手の操作", done.stdout)
+
+    def test_a_recording_that_did_not_work_is_not_a_success_and_the_app_is_restored(self):
+        cases = [
+            ({"STUB_MODE": "empty"}, 3, "no SwiftUI data"),
+            ({"STUB_MODE": "refused"}, 1, "cannot attach"),
+            ({"RUN_2_SECONDS": "1.5"}, 2, "did not fit"),
+        ]
+        for change, code, message in cases:
+            with self.subTest(change):
+                shutil.rmtree(self.work / "out", ignore_errors=True)
+                (self.work / "started").unlink(missing_ok=True)
+                before, self.env = self.env, {**self.env, **change}
+                done = self.record()
+                self.env = before
+                self.assertEqual(done.returncode, code, done.stderr)
+                self.assertIn(message, done.stderr)
+                self.assertFalse((self.work / "out/summary.json").exists())
+                self.assertEqual(self.lines("session.log")[-1], "close")
+                again = self.record()
+                self.assertEqual(again.returncode, 2)
+                self.assertIn("did not finish). Remove it", again.stderr)
+
+    def test_operations_that_cannot_fit_are_refused_before_recording(self):
+        self.env.update({"RUN_1_SECONDS": "1.1", "RUN_2_SECONDS": "1.1"})
+        done = self.record()
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("does not fit in 1s", done.stderr)
+        self.assertEqual([line for line in self.lines("calls.log") if "xctrace record" in line], [])
+        self.assertFalse((self.work / "out").exists())
+        self.assertEqual(self.lines("session.log")[-1], "close")
+
+    def test_a_slow_first_operation_alone_does_not_refuse_the_recording(self):
+        self.env["RUN_1_SECONDS"] = "1.1"
+        done = self.record()
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_an_output_that_cannot_be_created_is_a_usage_error(self):
+        (self.work / "file").write_text("")
+        done = self.run_tool("record", "one", "--runs", 1, "--seconds", 1, "--out", self.work / "file" / "out")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("could not create", done.stderr)
+        self.assertEqual(self.lines("session.log")[-1], "close")
+
+    def test_a_second_signal_does_not_cut_the_restore_short(self):
+        self.env["CLOSE_SECONDS"] = "1"
+        tool = subprocess.Popen(
+            [sys.executable, str(self.script), "record", "one", "--runs", "1", "--seconds", "60", "--out", str(self.work / "out")],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(tool.wait)
+        self.addCleanup(tool.kill)
+        for line in ("run one", "closing"):
+            deadline = time.monotonic() + 30
+            while line not in self.lines("session.log"):
+                self.assertLess(time.monotonic(), deadline, line)
+                time.sleep(0.01)
+            tool.send_signal(signal.SIGTERM)
+        self.assertEqual(tool.wait(30), 1)
+        self.assertEqual(self.lines("session.log")[-1], "close")
+
+    def test_nohup_keeps_recording_after_the_terminal_is_closed(self):
+        tool = subprocess.Popen(
+            [sys.executable, str(self.script), "record", "one", "--runs", "1", "--seconds", "1", "--out", str(self.work / "out")],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.addCleanup(tool.wait)
+        self.addCleanup(tool.kill)
+        deadline = time.monotonic() + 30
+        while not (self.work / "recorder.pid").exists():
+            self.assertLess(time.monotonic(), deadline, "the recorder did not start")
+            time.sleep(0.01)
+        tool.send_signal(signal.SIGHUP)
+        self.assertEqual(tool.wait(30), 0)
+
+    def test_a_reader_that_goes_away_does_not_leave_the_recorder_behind(self):
+        tool = subprocess.Popen(
+            [sys.executable, str(self.script), "record", "manual", "--runs", "1", "--seconds", "60", "--out", str(self.work / "out")],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(tool.wait)
+        self.addCleanup(tool.kill)
+        self.assertIn("recording 1/1", tool.stderr.readline())
+        tool.stderr.close()
+        self.assertNotEqual(tool.wait(30), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.work / "recorder.pid").read_text()), 0)
+
+    def test_does_not_touch_the_app_when_it_cannot_record(self):
+        self.env["STUB_MODE"] = "running"
+        done = self.record()
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("another xctrace", done.stderr)
+        self.env["STUB_MODE"] = ""
+        (self.work / "out").mkdir()
+        self.assertEqual(self.record().returncode, 2)
+        self.assertEqual(self.lines("session.log"), [])
+
+    def test_help_is_the_header_of_the_script(self):
+        done = self.run_tool("--help")
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("fake の使い方", done.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

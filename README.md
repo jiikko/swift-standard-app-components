@@ -174,6 +174,7 @@ UI 非依存のロギング product。**ログの入口と subsystem / category 
 | Toast のモデル / manager / 表示コンテナの詳細 | [docs/toast.md](docs/toast.md) |
 | 確認ダイアログ / ブロッキング進捗オーバーレイ | [docs/feedback.md](docs/feedback.md) |
 | ロギング (`AppLog` / `LogCategory` / `LogPrivacy`)・privacy の制約 | [docs/logging.md](docs/logging.md) |
+| SwiftUI の更新を記録して前後で比べる開発用の道具 (`Tools/swiftui-trace`) | [docs/swiftui-trace.md](docs/swiftui-trace.md) |
 | コピペ元の最小サンプル | [Examples/README.md](Examples/README.md) |
 
 ## 明示的に提供しないもの
@@ -226,6 +227,7 @@ lib が描くのはタブと + / × まで。帯の地・下の本体・境の�
 swift build              # SwiftLint plugin が build 時に走る
 swift test
 bin/generate-screenshots # docs/images/*.png を再生成 (UI 変更時は同コミットで)
+Tools/swiftui-trace/swiftui-trace-core-test # Tools/swiftui-trace の自己テスト
 ```
 
 このリポジトリ固有の作業ルール (commit 後の `origin/master` push 必須など) は [CLAUDE.md](CLAUDE.md) を参照。
