@@ -84,6 +84,22 @@ final class StandardTabStripModelTests: XCTestCase {
         try await waitUntil("did not supersede the unmeasured destination") { calls == [11, 0] }
     }
 
+    func testInterruptedMotionDoesNotRecenterVisibleTabsAfterItsLifetime() async throws {
+        var instant = ContinuousClock.now
+        let model = StandardTabStripModel<Tab>(now: { instant })
+        model.viewportWidth = 412
+        model.recordScrollRow(CGRect(x: 0, y: 0, width: 1216, height: 30))
+        model.recordTabSpan(1108...1208, for: 11)
+        model.recordTabSpan(108...208, for: 1)
+        var called = false
+        model.reveal(11) { _ in called = true }
+        try await waitUntil("first reveal did not start") { called }
+        model.recordScrollRow(CGRect(x: -100, y: 0, width: 1216, height: 30))
+        XCTAssertTrue(model.needsReveal(to: 1))
+        instant = instant.advanced(by: .seconds(1))
+        XCTAssertFalse(model.needsReveal(to: 1))
+    }
+
     // MARK: - 足したタブ
 
     func test_閉じたタブを縮めている途中に足したタブも足したと見る() {

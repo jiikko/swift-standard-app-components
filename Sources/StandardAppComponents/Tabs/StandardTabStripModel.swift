@@ -36,8 +36,14 @@ final class StandardTabStripModel<Item: Identifiable> {
     @ObservationIgnored private var tabSpans: [Item.ID: ClosedRange<CGFloat>] = [:]
     @ObservationIgnored private var scrollRow: CGRect?
     @ObservationIgnored var viewportWidth: CGFloat = 0
-    @ObservationIgnored private var revealDestination: Item.ID?
+    @ObservationIgnored private var revealDestination: (id: Item.ID, expires: ContinuousClock.Instant)?
     @ObservationIgnored private var revealRequest: UInt = 0
+
+    private let now: () -> ContinuousClock.Instant
+
+    init(now: @escaping () -> ContinuousClock.Instant = { .now }) {
+        self.now = now
+    }
 
     /// 描く並び。閉じた直後の描画ではまだ `closingTabs` に入っていない (onChange は描画の後) ので、同じ見分けでここでも残す
     func entries(for items: [Item], collapses: Bool) -> [StandardTabClosing.Entry<Item.ID>] {
@@ -83,7 +89,7 @@ final class StandardTabStripModel<Item: Identifiable> {
 
     func recordScrollRow(_ frame: CGRect) {
         scrollRow = frame
-        if let id = revealDestination, let end = destinationOffset(for: id), abs(end + frame.minX) <= 0.5 {
+        if let destination = revealDestination, let end = destinationOffset(for: destination.id), abs(end + frame.minX) <= 0.5 {
             revealDestination = nil
         }
     }
@@ -101,16 +107,21 @@ final class StandardTabStripModel<Item: Identifiable> {
         guard let id else { return }
         Task { @MainActor in
             guard self.revealRequest == request else { return }
-            // いま見えていても、前の選択へのスクロールが終わった時に隠れるなら向け直す。
-            let leavesViewport = self.revealDestination.map { previous in
-                previous != id && (self.destinationOffset(for: previous).map { self.needsScroll(to: id, at: $0) } ?? true)
-            } ?? false
-            guard self.needsScroll(to: id) || leavesViewport else { return }
-            self.revealDestination = id
-            withAnimation(.easeOut(duration: 0.2)) {
+            guard self.needsReveal(to: id) else { return }
+            let duration = 0.2
+            self.revealDestination = (id, self.now().advanced(by: .seconds(duration)))
+            withAnimation(.easeOut(duration: duration)) {
                 scroll(id)
             }
         }
+    }
+
+    func needsReveal(to id: Item.ID) -> Bool {
+        if needsScroll(to: id) { return true }
+        // 利用者のスクロール等で予想の終点に着かない場合、以降のクリックを古い要求で動かさない。
+        guard let previous = revealDestination, previous.id != id, now() < previous.expires else { return false }
+        // 今見えていても、前のスクロールの終点で隠れる (または終点が未計測) なら向け直す。
+        return destinationOffset(for: previous.id).map { needsScroll(to: id, at: $0) } ?? true
     }
 
     /// 選んだタブを見える所へ送るか。全部見えていれば送らない (押したタブの下で帯が動くと、ダブルクリックの 2 回目が
@@ -163,7 +174,7 @@ final class StandardTabStripModel<Item: Identifiable> {
         renderedItems = nextItems
         widths = widths.filter { liveIDSet.contains($0.key) || closingTabs[$0.key] != nil }
         tabSpans = tabSpans.filter { liveIDSet.contains($0.key) }
-        if let revealDestination, !liveIDSet.contains(revealDestination) { self.revealDestination = nil }
+        if let revealDestination, !liveIDSet.contains(revealDestination.id) { self.revealDestination = nil }
         appearingIDs = appearingIDs.filter { liveIDSet.contains($0) }
         if let draggingID, !liveIDSet.contains(draggingID) {
             resetDrag()
