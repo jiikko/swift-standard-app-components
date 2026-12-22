@@ -54,9 +54,17 @@ final class StandardTabStripRevealTests: XCTestCase {
             let viewport = scroll.contentView.bounds
             return rect.minX >= viewport.minX - 0.5 && rect.maxX <= viewport.maxX + 0.5
         }
+        let document = try XCTUnwrap(scroll.documentView)
+        var settledLastViewport = CGRect.zero
         for id in [11, 0, 11, 0] {
             selection.active = id
             try await waitUntil("selected \(id) did not enter the viewport") { visible(id) }
+            if id == 11 {
+                try await waitUntil("last tab is not settled") {
+                    abs(scroll.contentView.bounds.maxX - document.bounds.maxX) <= 0.5
+                }
+                settledLastViewport = scroll.contentView.bounds
+            }
         }
         try await waitUntil("first tab is not settled") { scroll.contentView.bounds.minX == 0 }
         let before = scroll.contentView.bounds.minX
@@ -66,7 +74,10 @@ final class StandardTabStripRevealTests: XCTestCase {
         XCTAssertEqual(scroll.contentView.bounds.minX, before, accuracy: 0.5)
         selection.active = 11
         try await waitUntil("first reveal did not start") { scroll.contentView.bounds.minX > before }
-        let interrupted = try XCTUnwrap((0..<10).first(where: visible))
+        let interrupted = try XCTUnwrap((0..<11).first { id in
+            guard let tab = frame(id) else { return false }
+            return visible(id) && tab.maxX < settledLastViewport.minX
+        }, "interruption must select a tab that the previous reveal would completely hide")
         selection.active = interrupted
         // The target is visible at the instant of selection even on the broken implementation.
         // Check after the previous 0.2 s reveal, not just when visibility first becomes true.
