@@ -102,44 +102,101 @@ final class StandardTabStripModelTests: XCTestCase {
         XCTAssertFalse(model.needsReveal(to: 1))
     }
 
-    /// 帯が 804 で止まっていて、続けて選んだ先頭のタブへの最初の scrollTo が無視された、という場面を作る
-    private func makeModelWithIgnoredScroll(
-        elapsed: Duration, settled: @escaping @MainActor () -> Void = {}
-    ) async throws -> (model: StandardTabStripModel<Tab>, calls: () -> Int) {
-        var instant = ContinuousClock.now
-        let model = StandardTabStripModel<Tab>(now: { instant }, settle: { settled() })
-        model.viewportWidth = 412
-        model.recordScrollRow(CGRect(x: 0, y: 0, width: 1216, height: 30))
-        model.recordTabSpan(1108...1208, for: 11)
-        model.recordTabSpan(8...108, for: 0)
-        var first = false
-        model.reveal(11) { _ in first = true }
-        try await waitUntil("first reveal did not start") { first }
-        model.recordScrollRow(CGRect(x: -804, y: 0, width: 1216, height: 30))
-        instant = instant.advanced(by: elapsed)
-        var calls = 0
-        model.reveal(0) { _ in
-            calls += 1
-            if calls == 2 { model.recordScrollRow(CGRect(x: 0, y: 0, width: 1216, height: 30)) }
+    /// 12 枚のタブが溢れた帯。`scrollTo` は記録するだけで、帯は `place` で動かす (無視された scrollTo を演じる)
+    @MainActor
+    private final class IgnoredScrollStrip {
+        private var instant = ContinuousClock.now
+        private(set) var calls: [Int] = []
+        private(set) var settles = 0
+        var onSettle: () -> Void = {}
+        private(set) lazy var model = StandardTabStripModel<Tab>(
+            now: { [unowned self] in instant },
+            settle: { [unowned self] in settles += 1; onSettle() }
+        )
+
+        init() {
+            model.viewportWidth = 412
+            for id in 0..<12 { model.recordTabSpan(CGFloat(8 + 100 * id)...CGFloat(108 + 100 * id), for: id) }
+            place(at: 0)
         }
-        try await waitUntil("second reveal did not start") { calls > 0 }
-        return (model, { calls })
+
+        func place(at offset: CGFloat) {
+            model.recordScrollRow(CGRect(x: -offset, y: 0, width: 1216, height: 30))
+        }
+
+        func select(_ id: Int, after elapsed: Duration = .zero) async {
+            instant = instant.advanced(by: elapsed)
+            model.reveal(id) { [unowned self] in calls.append($0) }
+            await drain()
+        }
+
+        func drain() async {
+            for _ in 0..<50 { await Task.yield() }
+        }
     }
 
-    func test_続けて選んだタブへの送りが無視されたら_見えるまで送り直す() async throws {
-        let (model, calls) = try await makeModelWithIgnoredScroll(elapsed: .milliseconds(260))
-        try await waitUntil("ignored scroll was not retried") { calls() == 2 }
-        XCTAssertFalse(model.needsScroll(to: 0))
-        for _ in 0..<20 { await Task.yield() }
-        XCTAssertEqual(calls(), 2)
+    func test_続けて選んだタブへの送りが無視されて前の送り先で止まったら_見えるまで送り直す() async {
+        let strip = IgnoredScrollStrip()
+        await strip.select(11)
+        strip.place(at: 804)
+        strip.onSettle = { if strip.calls.count == 3 { strip.place(at: 0) } }
+        await strip.select(0, after: .milliseconds(260))
+        XCTAssertEqual(strip.calls, [11, 0, 0])
     }
 
-    func test_前の送りから時間がたった選択は_利用者のスクロールを引き戻さない() async throws {
-        var settles = 0
-        let (_, calls) = try await makeModelWithIgnoredScroll(elapsed: .seconds(1)) { settles += 1 }
-        for _ in 0..<20 { await Task.yield() }
-        XCTAssertEqual(calls(), 1)
-        XCTAssertEqual(settles, 0)
+    func test_送りが続けて無視されて最初の送り先で止まっても送り直す() async {
+        let strip = IgnoredScrollStrip()
+        await strip.select(11)
+        strip.place(at: 400)
+        await strip.select(5, after: .milliseconds(100))
+        strip.onSettle = { strip.place(at: strip.calls.count == 3 ? 804 : 0) }
+        await strip.select(0, after: .milliseconds(100))
+        XCTAssertEqual(strip.calls, [11, 5, 0, 0])
+    }
+
+    func test_選んだ時は見えていて送らなくても_前の送りで隠れたら送り直す() async {
+        let strip = IgnoredScrollStrip()
+        await strip.select(11)
+        strip.onSettle = { strip.place(at: strip.calls.count == 1 ? 804 : 0) }
+        await strip.select(1, after: .milliseconds(260))
+        XCTAssertEqual(strip.calls, [11, 1])
+    }
+
+    func test_続けて選んだ後に利用者がスクロールした帯は引き戻さない() async {
+        let strip = IgnoredScrollStrip()
+        await strip.select(11)
+        strip.place(at: 804)
+        strip.onSettle = { strip.place(at: 500) }
+        await strip.select(0, after: .milliseconds(100))
+        XCTAssertEqual(strip.calls, [11, 0])
+        XCTAssertGreaterThan(strip.settles, 0)
+    }
+
+    func test_同じタブへの送りが重なっても見直さない() async {
+        let strip = IgnoredScrollStrip()
+        await strip.select(11)
+        await strip.select(11, after: .milliseconds(150))
+        XCTAssertEqual(strip.settles, 0)
+    }
+
+    func test_前の送りから時間がたった選択は見直さない() async {
+        let strip = IgnoredScrollStrip()
+        await strip.select(11)
+        strip.place(at: 804)
+        await strip.select(0, after: .seconds(1))
+        XCTAssertEqual(strip.settles, 0)
+    }
+
+    func test_送り直しの途中で選び直したら_前の選択へは戻さない() async {
+        let strip = IgnoredScrollStrip()
+        await strip.select(11)
+        strip.place(at: 804)
+        strip.onSettle = {
+            guard strip.settles == 1 else { return }
+            strip.model.reveal(10) { _ in }
+        }
+        await strip.select(0, after: .milliseconds(100))
+        XCTAssertEqual(strip.calls, [11, 0])
     }
 
     func test_帯の位置に応じて見えているタブが変わる() {

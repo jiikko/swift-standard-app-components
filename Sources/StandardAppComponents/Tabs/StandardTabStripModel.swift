@@ -39,7 +39,8 @@ final class StandardTabStripModel<Item: Identifiable> {
     @ObservationIgnored private var revealDestination: (id: Item.ID, expires: ContinuousClock.Instant)?
     @ObservationIgnored private var revealRequest: UInt = 0
 
-    @ObservationIgnored private var lastRevealStart: ContinuousClock.Instant?
+    /// 動きがまだ残っているかもしれない送り
+    @ObservationIgnored private var recentReveals: [(id: Item.ID, start: ContinuousClock.Instant)] = []
 
     private let now: () -> ContinuousClock.Instant
     private let settle: @MainActor () async -> Void
@@ -97,9 +98,14 @@ final class StandardTabStripModel<Item: Identifiable> {
 
     func recordScrollRow(_ frame: CGRect) {
         scrollRow = frame
-        if let destination = revealDestination, let end = destinationOffset(for: destination.id), abs(end + frame.minX) <= 0.5 {
+        if let destination = revealDestination, isAt(destinationOf: destination.id) {
             revealDestination = nil
         }
+    }
+
+    private func isAt(destinationOf id: Item.ID) -> Bool {
+        guard let scrollRow, let end = destinationOffset(for: id) else { return false }
+        return abs(end + scrollRow.minX) <= 0.5
     }
 
     private func destinationOffset(for id: Item.ID) -> CGFloat? {
@@ -116,15 +122,17 @@ final class StandardTabStripModel<Item: Identifiable> {
         Task { @MainActor in
             guard self.revealRequest == request else { return }
             // macOS 15 の SwiftUI は、動いている途中のスクロールに出した scrollTo を無視することがあり、帯は前の送り先で止まる
-            // (0.2 秒の動きに対し、0.26 秒後に出したものも無視された)。前の送りから間もないときだけ、止まった頃に見直して送り直す。
-            // いつも見直すと、送った直後に利用者が自分でスクロールした帯を引き戻す。
-            let mayBeIgnored = self.lastRevealStart.map { self.now() < $0.advanced(by: .milliseconds(500)) } ?? false
+            // (0.2 秒の動きに対し、0.26 秒後に出したものも無視された)。別のタブへの送りから間もないときだけ、止まった頃に見直して送り直す。
+            // 隠れているだけで送り直すと、利用者が自分でスクロールした帯を引き戻すので、前の送り先で止まっていることも確かめる。
+            let started = self.now()
+            self.recentReveals.removeAll { started >= $0.start.advanced(by: .milliseconds(500)) }
+            let previousIDs = self.recentReveals.map(\.id).filter { $0 != id }
             if self.needsReveal(to: id) { self.startReveal(to: id, scroll: scroll) }
-            guard mayBeIgnored else { return }
+            guard !previousIDs.isEmpty else { return }
             for _ in 0..<3 {
                 await self.settle()
                 guard self.revealRequest == request, self.needsScroll(to: id) else { return }
-                self.startReveal(to: id, scroll: scroll)
+                if previousIDs.contains(where: self.isAt(destinationOf:)) { self.startReveal(to: id, scroll: scroll) }
             }
         }
     }
@@ -132,7 +140,7 @@ final class StandardTabStripModel<Item: Identifiable> {
     private func startReveal(to id: Item.ID, scroll: (Item.ID) -> Void) {
         let duration = 0.2
         let start = now()
-        lastRevealStart = start
+        recentReveals.append((id, start))
         revealDestination = (id, start.advanced(by: .seconds(duration)))
         withAnimation(.easeOut(duration: duration)) {
             scroll(id)
@@ -147,8 +155,8 @@ final class StandardTabStripModel<Item: Identifiable> {
         return destinationOffset(for: previous.id).map { needsScroll(to: id, at: $0) } ?? true
     }
 
-    /// 選んだタブを見える所へ送るか。全部見えていれば送らない (押したタブの下で帯が動くと、ダブルクリックの 2 回目が
-    /// 隣のタブに当たる)。隠れている・一部が切れている・まだ測っていない (足した直後) なら送る
+    /// 帯が `offset` (省くと今の位置) にあるとき、タブが隠れているか。全部見えていれば送らない (押したタブの下で帯が動くと、
+    /// ダブルクリックの 2 回目が隣のタブに当たる)。まだ測っていない (足した直後) ときも true にして送る
     func needsScroll(to id: Item.ID, at offset: CGFloat? = nil) -> Bool {
         guard let span = tabSpans[id], let scrollRow, viewportWidth > 0 else { return true }
         let left = offset ?? -scrollRow.minX
