@@ -58,7 +58,8 @@ final class StandardTabStripModelTests: XCTestCase {
     }
 
     func testInFlightRevealConsidersBothCurrentAndDestinationViewports() async throws {
-        let model = StandardTabStripModel<Tab>()
+        let instant = ContinuousClock.now
+        let model = StandardTabStripModel<Tab>(now: { instant })
         model.viewportWidth = 412
         model.recordScrollRow(CGRect(x: 0, y: 0, width: 1216, height: 30))
         model.recordTabSpan(1108...1208, for: 11)
@@ -73,7 +74,8 @@ final class StandardTabStripModelTests: XCTestCase {
     }
 
     func testUnmeasuredDestinationCanStillDisplaceAVisibleSelection() async throws {
-        let model = StandardTabStripModel<Tab>()
+        let instant = ContinuousClock.now
+        let model = StandardTabStripModel<Tab>(now: { instant })
         model.viewportWidth = 412
         model.recordScrollRow(CGRect(x: 0, y: 0, width: 1216, height: 30))
         model.recordTabSpan(8...108, for: 0)
