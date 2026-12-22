@@ -451,9 +451,9 @@ def arriving(pipe: BinaryIO):
 
 def check_export(exporter: subprocess.Popen, errors: BinaryIO) -> None:
     try:
-        exporter.wait(60)
+        exporter.wait(EXPORT_STALL)
     except subprocess.TimeoutExpired:
-        raise Failure("xctrace export did not exit after its output ended") from None
+        raise Failure(f"xctrace export did not exit within {EXPORT_STALL}s after its output ended") from None
     if exporter.returncode != 0:
         errors.seek(0)
         raise Failure(f"xctrace export (rc {exporter.returncode}): {errors.read().decode(errors='replace').strip()}")
@@ -461,11 +461,13 @@ def check_export(exporter: subprocess.Popen, errors: BinaryIO) -> None:
 
 def summarize_trace(trace: Path) -> dict:
     """export を、ファイルに置かずに届いた分から集計する"""
-    with tempfile.TemporaryFile() as errors:
-        exporter = subprocess.Popen(
-            ["xcrun", "xctrace", "export", "--input", str(trace), "--xpath", f'/trace-toc/run[@number="1"]/data/table[@schema="{SCHEMA}"]'],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
-        try:
+    children: list[subprocess.Popen] = []
+    try:
+        with tempfile.TemporaryFile() as errors:
+            exporter = subprocess.Popen(
+                ["xcrun", "xctrace", "export", "--input", str(trace), "--xpath", f'/trace-toc/run[@number="1"]/data/table[@schema="{SCHEMA}"]'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
+            children.append(exporter)
             data = arriving(exporter.stdout)
             source = WithoutEventLists(lambda: next(data, b""))
             try:
@@ -476,10 +478,13 @@ def summarize_trace(trace: Path) -> dict:
                 raise
             check_export(exporter, errors)
             return result
-        finally:
-            with uninterrupted():
-                stop_child(exporter)
-                exporter.stdout.close()
+    except OSError as error:
+        raise Failure(f"xctrace export: {error}") from error
+    finally:
+        with uninterrupted():
+            for child in children:
+                stop_child(child)
+                child.stdout.close()
 
 
 def tail(log: Path) -> str:

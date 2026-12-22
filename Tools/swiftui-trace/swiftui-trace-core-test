@@ -81,6 +81,7 @@ if name == "notifyutil":
 elif name == "pgrep": sys.exit(0 if mode == "running" else 1)
 elif name == "xcrun" and args[1] == "record":
     if mode == "refused": print("cannot attach"); sys.exit(2)
+    if mode == "export-missing": Path(sys.argv[0]).unlink()  # 記録の後に、export だけを起こせなくする
     (work / "recorder.pid").write_text(str(os.getpid()))
     (work / "started").touch()
     time.sleep(int(args[args.index("--time-limit") + 1][:-1]))
@@ -92,7 +93,8 @@ elif name == "xcrun" and args[1] == "export":
     if mode == "export-fails": print(xml[:-60], flush=True); sys.exit("the trace is broken")
     if mode == "export-fails-late": print(xml, flush=True); sys.exit("the trace is broken")
     if mode == "export-stalls": print(xml[:-60], flush=True); time.sleep(60)
-    print(xml)
+    print(xml, flush=True)
+    if mode == "export-lingers": os.close(1); time.sleep(60)
 elif name == "git": print("" if "status" in args else "a" * 40)
 else: print(name + " 1")
 """
@@ -330,6 +332,14 @@ class SwiftUITraceCoreTest(unittest.TestCase):
                     os.kill(int(pid_file.read_text()), 0)
                 self.assertEqual(self.lines("session.log")[-1], "close")
 
+    def test_an_export_that_cannot_start_is_reported_without_a_traceback(self):
+        self.env["STUB_MODE"] = "export-missing"
+        self.env["PATH"] = str(self.work / "stubs")
+        done = self.record()
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("xctrace export: ", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
     def test_a_termination_signal_stops_the_export_too(self):
         self.env["STUB_MODE"] = "export-stalls"
         tool = subprocess.Popen([sys.executable, str(self.script), "record", "one", "--runs", "1", "--seconds", "1", "--out", str(self.work / "out")],
@@ -358,6 +368,7 @@ class SwiftUITraceCoreTest(unittest.TestCase):
         cases = [
             ({"STUB_MODE": "empty"}, 3, "no SwiftUI data"),
             ({"STUB_MODE": "refused"}, 1, "cannot attach"),
+            ({"STUB_MODE": "export-lingers", "EXPORT_STALL": "0.3"}, 1, "did not exit within 0.3s"),
             ({"STUB_MODE": "export-fails"}, 1, "xctrace export (rc 1): the trace is broken"),
             ({"STUB_MODE": "export-fails-late"}, 1, "xctrace export (rc 1): the trace is broken"),
             ({"STUB_MODE": "export-stalls", "EXPORT_STALL": "0.3"}, 1, "sent nothing for 0.3s"),
