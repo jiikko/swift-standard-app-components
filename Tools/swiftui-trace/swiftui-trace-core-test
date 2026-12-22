@@ -71,6 +71,7 @@ work = Path(os.environ["STUB_WORK"])
 name, args, mode = Path(sys.argv[0]).name, sys.argv[1:], os.environ.get("STUB_MODE", "")
 with (work / "calls.log").open("a") as f: print(name, *args, file=f)
 if name == "notifyutil":
+    if mode == "deaf": sys.exit(2)
     while not (work / "started").exists(): time.sleep(0.01)
     (work / "started").unlink()
 elif name == "pgrep": sys.exit(0 if mode == "running" else 1)
@@ -223,6 +224,28 @@ class SwiftUITraceCoreTest(unittest.TestCase):
         few = self.run_tool("compare", self.fake_record("a", [10, 11, 12, 13, 14]), self.fake_record("b", [3, 4, 5, 6]))
         self.assertIn("5 回より少なく", few.stdout)
         self.assertNotIn("5 回より少なく", self.run_tool("compare", self.work / "a", self.fake_record("c", [3, 4, 5, 6, 7])).stdout)
+
+    def test_compare_says_that_manual_operations_are_not_checked(self):
+        records = [self.fake_record(n, [1], scenario="manual") for n in ("a", "b")]
+        self.assertIn("manual は", self.run_tool("compare", *records).stdout)
+        self.assertNotIn("manual は", self.run_tool("compare", self.fake_record("c", [1]), self.fake_record("d", [1])).stdout)
+
+    def test_a_record_whose_runs_lack_a_key_is_refused_without_a_traceback(self):
+        a = self.fake_record("a", [10])
+        meta = json.loads((a / "summary.json").read_text())
+        del meta["runs"][0]["causeKinds"]
+        (a / "summary.json").write_text(json.dumps(meta))
+        done = self.run_tool("show", a)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("causeKinds", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_does_not_operate_when_the_start_of_the_recording_is_unknown(self):
+        self.env["STUB_MODE"] = "deaf"
+        done = self.record()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("notifyutil failed (rc 2)", done.stderr)
+        self.assertEqual(self.lines("session.log").count("run one"), 1)  # 記録の外の 1 回だけ
 
     def test_a_record_of_another_version_is_refused_without_a_traceback(self):
         a = self.fake_record("a", [10])

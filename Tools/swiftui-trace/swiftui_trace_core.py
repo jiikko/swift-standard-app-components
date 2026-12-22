@@ -265,6 +265,7 @@ def load(directory: str) -> dict:
     except (OSError, ValueError) as error:
         raise Failure(f"could not read {path}: {error}", 2) from error
     missing = [k for k in (*CONDITIONS, "build", "commit", "dirty", "runs") if k not in meta]
+    missing += sorted({k for run in meta.get("runs", []) for k in ("rows", "updates", "causes", "causeKinds") if k not in run})
     if missing:
         raise Failure(f"{path} has no {', '.join(missing)} (recorded by another version of this tool). Record it again", 2)
     return meta
@@ -281,6 +282,8 @@ def cmd_compare(args) -> None:
     print_conditions(after)
     if before["build"] == after["build"]:
         print("注意: 前と後が同じビルド。値の揺れを見る比較で、変更の効果ではない")
+    if before["scenario"] == MANUAL:
+        print("注意: manual は、前と後で同じ操作を同じ回数したかを道具が確かめられない")
     if min(len(before["runs"]), len(after["runs"])) < 5:
         # 差が無くても範囲が重ならない確率は、3 回ずつで 10%、5 回ずつで 0.8% (各 run が独立なとき)
         print("注意: 記録が 5 回より少なく、`*` は揺れだけでも付きやすい。変更の効果の根拠にしない")
@@ -362,6 +365,8 @@ def record_once(app: App, session: Session, scenario: str, trace: Path, seconds:
             if time.monotonic() > deadline:
                 raise Failure(f"xctrace did not start recording within {START_TIMEOUT}s. See {log}")
             time.sleep(0.1)
+        if waiter.returncode != 0:
+            raise Failure(f"notifyutil failed (rc {waiter.returncode}), so the start of the recording is unknown")
         began = time.monotonic()
         if scenario == MANUAL:
             note(f"recording for {seconds}s. Do the operation now, the same number of times in every run")
