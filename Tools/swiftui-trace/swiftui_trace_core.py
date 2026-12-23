@@ -38,6 +38,7 @@ REQUIRED = ("duration", "update-type", "module", "view-name", "description")
 STEP_INTERVAL = 0.2
 START_TIMEOUT = 60
 SAVE_TIMEOUT = 300
+ATTACH_TIMEOUT = 120
 EXPORT_STALL = 300    # export から何も届かないと諦める秒数。全体の長さは更新の数で何倍にもなるので、上限を置かない
 TOP_CAUSES = 10       # 表示する数
 SAVED_CAUSES = 100    # run ごとに残す数
@@ -386,6 +387,46 @@ def measured(session: Session, scenario: str, seconds: int) -> str:
                   "Raise --seconds (compare needs the same value in both records)", 2)
 
 
+def start_recorder(pid: int, seconds: int, trace: Path, *options: str) -> subprocess.Popen:
+    """xctrace の出力は、trace の隣の .log に書く"""
+    with trace.with_suffix(".log").open("w", encoding="utf-8") as out:
+        return subprocess.Popen(
+            ["xcrun", "xctrace", "record", "--template", "SwiftUI", "--attach", str(pid), "--no-prompt",
+             "--time-limit", f"{seconds}s", *options, "--output", str(trace)],
+            stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+
+
+def attach_once(pid: int) -> None:
+    """1 秒だけ記録して捨てる。Session の prepare で、記録する view を作る前 (素材を開く前) に呼ぶ。
+
+    アプリを起動してから最初につなぐより前に作られた view は、名前の代わりに SwiftUI の内部の説明で出るので、
+    起動して最初の記録と 2 本目以降の記録で行の名前が食い違う (2026-12-23 に SnapTrim で実測)。
+    """
+    failure = throwaway_recording(pid)
+    if failure:
+        # 途中で止めた記録の後は、次の 1 回だけ「Failed stopping ktrace session」で失敗し、その次は通る (同じ日に実測)
+        note(f"the first attach to the app failed. Trying once more ({failure})")
+        failure = throwaway_recording(pid)
+    if failure:
+        raise Failure(f"the first attach to the app failed twice ({failure})")
+
+
+def throwaway_recording(pid: int) -> str:
+    """xctrace が失敗で終わったら理由を返す"""
+    refuse_a_second_xctrace()
+    with tempfile.TemporaryDirectory(prefix="swiftui-trace-first.") as directory:
+        trace = Path(directory) / "first.trace"
+        recorder = start_recorder(pid, 1, trace)
+        try:
+            recorder.wait(ATTACH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise Failure(f"the first attach to the app did not finish within {ATTACH_TIMEOUT:g}s: {tail(trace.with_suffix('.log'))}") from None
+        finally:
+            with uninterrupted():
+                stop_child(recorder)
+        return "" if recorder.returncode == 0 else f"rc {recorder.returncode}: {tail(trace.with_suffix('.log'))}"
+
+
 def record_once(app: App, session: Session, scenario: str, trace: Path, seconds: int) -> dict:
     refuse_a_second_xctrace()
     name = f"{app.notify_prefix}.swiftui-trace.{os.getpid()}.{trace.stem}"
@@ -395,11 +436,7 @@ def record_once(app: App, session: Session, scenario: str, trace: Path, seconds:
         waiter = subprocess.Popen(["notifyutil", "-1", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         children.append(waiter)
         time.sleep(0.5)  # notifyutil が通知を登録するまでの間。間に合わなければ下の START_TIMEOUT で失敗になる
-        with log.open("w", encoding="utf-8") as out:
-            recorder = subprocess.Popen(
-                ["xcrun", "xctrace", "record", "--template", "SwiftUI", "--attach", str(session.pid), "--no-prompt",
-                 "--time-limit", f"{seconds}s", "--notify-tracing-started", name, "--output", str(trace)],
-                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        recorder = start_recorder(session.pid, seconds, trace, "--notify-tracing-started", name)
         children.append(recorder)
         deadline = time.monotonic() + START_TIMEOUT
         while waiter.poll() is None:
