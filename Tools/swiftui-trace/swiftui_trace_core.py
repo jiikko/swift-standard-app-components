@@ -389,11 +389,14 @@ def measured(session: Session, scenario: str, seconds: int) -> str:
 
 def start_recorder(pid: int, seconds: int, trace: Path, *options: str) -> subprocess.Popen:
     """xctrace の出力は、trace の隣の .log に書く"""
-    with trace.with_suffix(".log").open("w", encoding="utf-8") as out:
-        return subprocess.Popen(
-            ["xcrun", "xctrace", "record", "--template", "SwiftUI", "--attach", str(pid), "--no-prompt",
-             "--time-limit", f"{seconds}s", *options, "--output", str(trace)],
-            stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+    try:
+        with trace.with_suffix(".log").open("w", encoding="utf-8") as out:
+            return subprocess.Popen(
+                ["xcrun", "xctrace", "record", "--template", "SwiftUI", "--attach", str(pid), "--no-prompt",
+                 "--time-limit", f"{seconds}s", *options, "--output", str(trace)],
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+    except OSError as error:
+        raise Failure(f"xctrace record: {error}") from error
 
 
 def attach_once(pid: int) -> None:
@@ -416,6 +419,8 @@ def throwaway_recording(pid: int) -> str:
     refuse_a_second_xctrace()
     with tempfile.TemporaryDirectory(prefix="swiftui-trace-first.") as directory:
         trace = Path(directory) / "first.trace"
+        # この行と try の間で止められると、xctrace は片付けられずに残る。1 秒の記録で自分で終わるので、塞いでいない。
+        # 残った xctrace が次の記録を妨げる例が出たら、起動の間だけ signal を保留する
         recorder = start_recorder(pid, 1, trace)
         try:
             recorder.wait(ATTACH_TIMEOUT)

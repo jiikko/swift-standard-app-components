@@ -107,6 +107,7 @@ elif name == "xcrun" and args[1] == "export":
     if mode == "export-stalls": print(xml[:-60], flush=True); time.sleep(60)
     print(xml, flush=True)
     if mode == "export-lingers": os.close(1); time.sleep(60)
+elif name == "sysctl" and mode == "xcrun-missing": Path(sys.argv[0]).with_name("xcrun").unlink()
 elif name == "git": print("" if "status" in args else "a" * 40)
 else: print(name + " 1")
 """
@@ -410,6 +411,24 @@ class SwiftUITraceCoreTest(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("xctrace export: ", done.stderr)
         self.assertNotIn("Traceback", done.stderr)
+
+    def test_a_recorder_that_cannot_start_is_reported_without_a_traceback(self):
+        xcrun = self.work / "stubs" / "xcrun"
+        stub = xcrun.read_text()
+        for first in ({"ATTACH_FIRST": "1"}, {}):
+            with self.subTest(first):
+                shutil.rmtree(self.work / "out", ignore_errors=True)
+                xcrun.write_text(stub)
+                xcrun.chmod(0o755)
+                before, self.env = self.env, {**self.env, **first, "STUB_MODE": "xcrun-missing", "PATH": str(self.work / "stubs")}
+                done = self.record()
+                self.env = before
+                self.assertFalse(xcrun.exists())
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn("xctrace record: ", done.stderr)
+                self.assertNotIn("Traceback", done.stderr)
+                self.assertEqual(self.lines("session.log")[-1], "close")
+                self.assert_nothing_left_of_the_first_attach()
 
     def test_a_termination_signal_stops_the_export_too(self):
         self.env["STUB_MODE"] = "export-stalls"
